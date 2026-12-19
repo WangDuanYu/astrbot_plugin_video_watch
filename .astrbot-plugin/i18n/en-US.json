@@ -1,0 +1,15 @@
+{
+  "metadata": {
+    "display_name": "Watch With You (我会陪你刷视频)"
+  },
+  "views": {
+    "dashboard": {
+      "title": "Watch With You"
+    }
+  },
+  "pages": {
+    "dashboard": {
+      "title": "Watch With You"
+    }
+  }
+}
