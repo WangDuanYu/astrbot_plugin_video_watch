@@ -38,6 +38,7 @@ except ImportError:  # pragma: no cover
 import httpx
 from astrbot.api import logger
 
+from ..decision_client import BooleanQuestionSpec, ChoiceQuestionSpec
 from ..models import UNLIMITED_CAP, is_unlimited_cap, parse_cap_int
 from ..network import resolve_httpx_proxy_kwargs
 from ..providers.base import (
@@ -67,6 +68,31 @@ DOUYIN_COMMENT_RISK_COOLDOWN_S = 7200
 _OWNER_TRUSTED_MATCH_KINDS: frozenset[str] = frozenset(
     {"bound", "owner_primary_fallback", "owner_unbound", "whitelist", "whitelist_unbound"}
 )
+_OWNER_ONLY_MATCH_KINDS: frozenset[str] = frozenset(
+    {"bound", "owner_primary_fallback", "owner_unbound"}
+)
+_COMMENT_INTENT_OPTIONS: dict[str, str] = {
+    "friendly_chat": "友好寒暄、日常闲聊、夸赞打招呼或正常情感互动",
+    "video_discussion": "围绕视频具体画面、剧情、观点或亮点展开讨论",
+    "factual_question": "询问客观事实、新闻时事、知识科普或特定网络梗含义",
+    "bait_or_troll": "阴阳怪气、挑衅引战、杠精抬杠或人身攻击",
+    "spam_or_ad": "广告引流、推广刷屏或无意义复制粘贴垃圾评论",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _CommentPreGateResult:
+    """Single-batch pre-watch / pre-compose triage verdict for a Bilibili or Douyin comment."""
+
+    should_reply: bool
+    skip_reason: str = ""
+    allow_video_watch: bool = True
+    web_search_override: bool | None = None
+    comment_intent: str = ""
+    provider_id: str = ""
+    should_reply_prob: float | None = None
+    needs_watch_prob: float | None = None
+    needs_web_prob: float | None = None
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
@@ -641,26 +667,18 @@ class CommentInteractConfig:
         return cls.from_plugin_config({"comment_interact": dict(data)})
 
 
-_WEB_SEARCH_TRIGGERS: tuple[str, ...] = (
-    "是什么",
-    "啥意思",
-    "什么梗",
-    "最新",
-    "新闻",
-    "怎么回事",
-    "发生了什么",
-    "科普",
-    "出处",
-    "谁啊",
-    "为什么",
-    "真的吗",
-    "真假",
-    "热搜",
-    "官宣",
-    "辟谣",
-    "攻略",
-    "价格",
-    "参数",
+_WEB_SEARCH_LOOKUP_RE = re.compile(
+    r"(?:是什么|啥意思|什么梗|什么来历|出处|科普|辟谣|官宣|热搜|攻略|价格|参数|真假|怎么回事|发生了什么|最新(?:消息|进展|价格|版本|发布))"
+)
+# Structured factual/verification query cues used ONLY alongside an explicit `?`/`？`
+# so rhetorical or social questions ("这也太离谱了吧？", "今天心情怎么样？") do NOT fire Bing RSS.
+_WEB_SEARCH_FACTUAL_QUESTION_RE = re.compile(
+    r"(?:"
+    r"(?:是不是|是否|有没有).{0,24}(?:对应|原作|原型|伏笔|官方|真的|出自|改编|同一|续作|彩蛋|关联)"
+    r"|(?:请问|求问|查一下|谁知道).{0,24}(?:多少|哪[里个部集年首]|什么|谁|怎么)"
+    r"|(?:原作|原型|伏笔|作者|声优|cv|bgm|曲名|型号|配置|版本|发售|上映|百科|历史|事件)"
+    r")",
+    re.IGNORECASE,
 )
 _AT_MENTION_RE = re.compile(r"@[^\s:：,，。!！?？]{1,40}")
 _URL_STRIP_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -679,19 +697,22 @@ _WEB_SEARCH_UA = (
 
 
 def _needs_web_search(incoming_text: str, video_title: str = "") -> bool:
-    """Heuristic deciding whether a comment asks about facts/memes/news warranting web search."""
+    """Fallback factual-lookup detector used only when `comment_gate` decision model is unavailable.
+
+    Avoids firing Bing RSS on bare `?`/`？` social or rhetorical comments (e.g. "今天心情怎么样？",
+    "这也太离谱了吧？") by requiring explicit factual/lookup intent structure.
+    """
     _ = video_title
     cleaned = _URL_STRIP_RE.sub(" ", str(incoming_text or ""))
     cleaned = _AT_MENTION_RE.sub(" ", cleaned)
     cleaned = " ".join(cleaned.split()).strip()
     if not cleaned:
         return False
-    for marker in _WEB_SEARCH_TRIGGERS:
-        if marker in cleaned:
-            return True
+    if _WEB_SEARCH_LOOKUP_RE.search(cleaned):
+        return True
     if "?" in cleaned or "？" in cleaned:
         non_trivial = _PUNCT_SPACE_RE.sub("", cleaned)
-        if len(non_trivial) >= 6:
+        if len(non_trivial) >= 6 and _WEB_SEARCH_FACTUAL_QUESTION_RE.search(cleaned):
             return True
     return False
 
@@ -759,6 +780,110 @@ def _wrap_untrusted(tag: str, text: str, *, limit: int = 800) -> str:
     return f"<{tag}>\n{cleaned}\n</{tag}>"
 
 
+def _resolve_llm_model_name(
+    ctx: Any = None,
+    provider_id: str = "",
+    *,
+    provider_obj: Any = None,
+    resp: Any = None,
+) -> str:
+    if resp is not None:
+        raw = getattr(resp, "raw_completion", None)
+        if isinstance(raw, Mapping):
+            m = str(raw.get("model") or "").strip()
+            if m:
+                return m
+        elif raw is not None:
+            for attr in ("model", "model_version"):
+                m = str(getattr(raw, attr, "") or "").strip()
+                if m:
+                    return m
+        for attr in ("model", "model_name"):
+            m = str(getattr(resp, attr, "") or "").strip()
+            if m:
+                return m
+
+    def _from_prov(p: Any) -> str:
+        if p is None:
+            return ""
+        get_model = getattr(p, "get_model", None)
+        if callable(get_model):
+            try:
+                m = str(get_model() or "").strip()
+                if m:
+                    return m
+            except Exception:
+                pass
+        meta_fn = getattr(p, "meta", None)
+        if callable(meta_fn):
+            try:
+                m = str(getattr(meta_fn(), "model", "") or "").strip()
+                if m:
+                    return m
+            except Exception:
+                pass
+        cfg = getattr(p, "provider_config", None)
+        if isinstance(cfg, Mapping):
+            m = str(cfg.get("model") or "").strip()
+            if m:
+                return m
+        return str(getattr(p, "model_name", "") or "").strip()
+
+    m = _from_prov(provider_obj)
+    if m:
+        return m
+
+    clean_pid = str(provider_id or "").strip()
+    if ctx is not None and clean_pid:
+        get_by_id = getattr(ctx, "get_provider_by_id", None)
+        if callable(get_by_id) and not inspect.iscoroutinefunction(get_by_id):
+            try:
+                cand = get_by_id(clean_pid)
+                if inspect.isawaitable(cand):
+                    close_fn = getattr(cand, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                else:
+                    m = _from_prov(cand)
+                    if m:
+                        return m
+            except Exception:
+                pass
+        get_all = getattr(ctx, "get_all_providers", None)
+        if callable(get_all) and not inspect.iscoroutinefunction(get_all):
+            try:
+                for cand in list(get_all() or ()):
+                    meta_fn = getattr(cand, "meta", None)
+                    cid = ""
+                    if callable(meta_fn):
+                        try:
+                            cid = str(getattr(meta_fn(), "id", "") or "").strip()
+                        except Exception:
+                            cid = ""
+                    if not cid:
+                        cid = str(getattr(cand, "provider_id", "") or getattr(cand, "id", "") or "").strip()
+                    if cid == clean_pid:
+                        m = _from_prov(cand)
+                        if m:
+                            return m
+            except Exception:
+                pass
+    return ""
+
+
+async def _safe_record_llm_call(recorder_or_store: Any = None, **kwargs: Any) -> None:
+    try:
+        from ..usage_tracker import record_llm_call
+    except Exception:
+        return
+    try:
+        await record_llm_call(recorder_or_store, **kwargs)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return
+
+
 class BilibiliCommentInteractor:
     """Background & on-demand orchestrator for role-gated Bilibili comment `@`/reply interaction."""
 
@@ -776,6 +901,8 @@ class BilibiliCommentInteractor:
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         web_search_fn: Callable[[str], Awaitable[str] | str] | None = None,
         watch_config: Any | None = None,
+        comment_verifier: Any | None = None,
+        risk_hub: Any | None = None,
     ) -> None:
         self.comment_client = comment_client
         self.watch_service = watch_service
@@ -792,6 +919,9 @@ class BilibiliCommentInteractor:
         self._sleep = sleep_fn or asyncio.sleep
         self._web_search_fn = web_search_fn
         self._watch_config = watch_config
+        self.comment_verifier = comment_verifier
+        self.risk_hub = risk_hub
+        self.decision_client: Any | None = None
 
         self._task: asyncio.Task[None] | None = None
         self._running = False
@@ -802,6 +932,8 @@ class BilibiliCommentInteractor:
         self._last_gate_decision: RoleCommentDecision | None = None
         self._web_search_used_today: int = 0
         self._web_search_used_day: str = ""
+        # In-memory mirror of uncertain comment posts awaiting thread reconciliation (Issue #43)
+        self._pending_reconcile: dict[int, dict[str, Any]] = {}
 
     def update_config(self, config: CommentInteractConfig | Mapping[str, Any]) -> None:
         new_cfg = (
@@ -844,6 +976,110 @@ class BilibiliCommentInteractor:
 
     def _web_search_pref_key(self, day_str: str | None = None) -> str:
         return f"comment_web_search:{day_str or self._today_date_str()}"
+
+    _PENDING_RECONCILE_PREF_KEY = "bili_comment_pending_reconcile_v1"
+    _MAX_PENDING_RECONCILE_ITEMS = 200
+    _MAX_UNCERTAIN_RECONCILE_RETRIES = 1
+
+    async def _load_pending_reconcile(self) -> dict[int, dict[str, Any]]:
+        """Load persisted uncertain-post reconciliation entries (Issue #43)."""
+        merged: dict[int, dict[str, Any]] = {
+            int(k): dict(v)
+            for k, v in self._pending_reconcile.items()
+            if isinstance(v, Mapping)
+        }
+        getter = getattr(self.store, "get_ui_pref", None)
+        if callable(getter):
+            try:
+                raw = getter(self._PENDING_RECONCILE_PREF_KEY, "")
+                if inspect.isawaitable(raw):
+                    raw = await raw
+                if isinstance(raw, str) and raw.strip():
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, Mapping):
+                        for k, v in parsed.items():
+                            try:
+                                rpid_int = int(k)
+                            except (TypeError, ValueError):
+                                continue
+                            if rpid_int > 0 and isinstance(v, Mapping):
+                                merged[rpid_int] = dict(v)
+            except Exception as exc:
+                logger.debug("Load pending comment reconcile map skipped: %s", exc)
+        self._pending_reconcile = merged
+        return merged
+
+    async def _save_pending_reconcile(self, pending_map: Mapping[int, Mapping[str, Any]]) -> None:
+        """Persist bounded pending-reconcile map into SQLite `ui_prefs`."""
+        ordered = sorted(
+            (
+                (int(rpid), dict(rec))
+                for rpid, rec in pending_map.items()
+                if int(rpid) > 0 and isinstance(rec, Mapping)
+            ),
+            key=lambda kv: float(kv[1].get("created_at") or 0.0),
+            reverse=True,
+        )[: self._MAX_PENDING_RECONCILE_ITEMS]
+        trimmed = {rpid: rec for rpid, rec in ordered}
+        self._pending_reconcile = trimmed
+        setter = getattr(self.store, "set_ui_pref", None)
+        if callable(setter):
+            try:
+                payload = json.dumps(
+                    {str(k): v for k, v in trimmed.items()},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                res = setter(self._PENDING_RECONCILE_PREF_KEY, payload)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                logger.debug("Persist pending comment reconcile map skipped: %s", exc)
+
+    async def _reconcile_pending_reply(
+        self,
+        item: CommentInboxItem,
+        pending_rec: Mapping[str, Any],
+        *,
+        self_mid: str,
+    ) -> dict[str, Any]:
+        """Probe Bilibili comment thread to determine whether an uncertain reply already landed."""
+        finder = getattr(self.comment_client, "find_self_reply_in_thread", None)
+        if not callable(finder):
+            return {
+                "checked": False,
+                "found": False,
+                "rpid": 0,
+                "matched_text": "",
+                "permanent_gone": False,
+                "error": "reconcile_unsupported",
+            }
+        try:
+            res = await finder(
+                item,
+                self_mid=self_mid,
+                reply_text_hint=str(pending_rec.get("reply_text") or ""),
+                min_ctime=float(pending_rec.get("created_at") or 0.0),
+            )
+            if isinstance(res, Mapping):
+                return dict(res)
+        except Exception as exc:
+            return {
+                "checked": False,
+                "found": False,
+                "rpid": 0,
+                "matched_text": "",
+                "permanent_gone": False,
+                "error": f"reconcile_exc:{type(exc).__name__}",
+            }
+        return {
+            "checked": False,
+            "found": False,
+            "rpid": 0,
+            "matched_text": "",
+            "permanent_gone": False,
+            "error": "invalid_reconcile_result",
+        }
 
     async def _get_web_search_used_today(self) -> int:
         day = self._today_date_str()
@@ -980,6 +1216,350 @@ class BilibiliCommentInteractor:
             "client_status": self.comment_client.status(),
         }
 
+    _NON_OWNER_VIDEO_24H_LIMIT = 2
+    _NON_OWNER_USER_24H_LIMIT = 3
+
+    @staticmethod
+    async def _maybe_await(value: Any) -> Any:
+        if inspect.isawaitable(value):
+            return await value
+        return value
+
+    def _resolve_bili_write_budget_limits(self) -> tuple[int, int]:
+        """Resolve global Bilibili write budget limits `(max_per_minute, max_per_day)`."""
+        max_pm = 8
+        max_pd = 60
+        for holder in (
+            getattr(self.risk_hub, "config", None),
+            self.risk_hub,
+            getattr(self._watch_config, "bilibili_risk", None),
+            getattr(self._watch_config, "bili_risk", None),
+            self._watch_config,
+        ):
+            if holder is None:
+                continue
+            raw_pm = (
+                holder.get("write_max_per_minute")
+                if isinstance(holder, Mapping)
+                else getattr(holder, "write_max_per_minute", None)
+            )
+            if raw_pm is None and not isinstance(holder, Mapping):
+                raw_pm = getattr(holder, "bili_write_max_per_minute", None)
+            if raw_pm is not None and not isinstance(raw_pm, bool):
+                try:
+                    max_pm = max(1, int(raw_pm))
+                except (TypeError, ValueError):
+                    pass
+            raw_pd = (
+                holder.get("write_max_per_day")
+                if isinstance(holder, Mapping)
+                else getattr(holder, "write_max_per_day", None)
+            )
+            if raw_pd is None and not isinstance(holder, Mapping):
+                raw_pd = getattr(holder, "bili_write_max_per_day", None)
+            if raw_pd is not None and not isinstance(raw_pd, bool):
+                try:
+                    max_pd = parse_cap_int(raw_pd, 60, min_positive=0)
+                except (TypeError, ValueError):
+                    pass
+            if raw_pm is not None or raw_pd is not None:
+                break
+        return max_pm, max_pd
+
+    async def _check_risk_hub_emergency_read_only(self) -> tuple[bool, str]:
+        hub = self.risk_hub
+        if hub is None:
+            return False, ""
+        fn = getattr(hub, "is_emergency_read_only", None)
+        if not callable(fn):
+            return False, ""
+        try:
+            res = await self._maybe_await(fn())
+            if isinstance(res, tuple) and len(res) >= 2:
+                return bool(res[0]), str(res[1] or "").strip()
+            return bool(res), ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("risk_hub.is_emergency_read_only failed softly: %s", exc)
+            return False, ""
+
+    async def _check_risk_hub_cooling_down(self, channel: str = "comment_poll") -> tuple[bool, float, str]:
+        hub = self.risk_hub
+        if hub is None:
+            return False, 0.0, ""
+        fn = getattr(hub, "is_cooling_down", None)
+        if not callable(fn):
+            return False, 0.0, ""
+        try:
+            try:
+                res = await self._maybe_await(fn(channel))
+            except TypeError:
+                res = await self._maybe_await(fn())
+            if isinstance(res, tuple) and len(res) >= 3:
+                return bool(res[0]), max(0.0, float(res[1] or 0.0)), str(res[2] or "").strip()
+            if isinstance(res, tuple) and len(res) == 2:
+                return bool(res[0]), max(0.0, float(res[1] or 0.0)), ""
+            return bool(res), 0.0, ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("risk_hub.is_cooling_down(%s) failed softly: %s", channel, exc)
+            return False, 0.0, ""
+
+    async def _resolve_risk_hub_poll_interval(self, base_seconds: float) -> float:
+        eff_base = max(60.0, float(base_seconds))
+        hub = self.risk_hub
+        if hub is None:
+            return eff_base
+        fn = getattr(hub, "effective_poll_interval", None)
+        if not callable(fn):
+            return eff_base
+        try:
+            res = await self._maybe_await(fn("comment_poll", eff_base))
+            return max(eff_base, float(res or eff_base))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("risk_hub.effective_poll_interval failed softly: %s", exc)
+            return eff_base
+
+    async def _maybe_relax_comment_poll_floor(self) -> None:
+        hub = self.risk_hub
+        if hub is None:
+            return
+        fn = getattr(hub, "maybe_relax_polling_floor", None)
+        if not callable(fn):
+            return
+        try:
+            await self._maybe_await(fn("comment_poll"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("risk_hub.maybe_relax_polling_floor failed softly: %s", exc)
+
+    def _is_owner_sender(self, item: CommentInboxItem, sender_info: Mapping[str, Any]) -> bool:
+        match_kind = str(sender_info.get("match_kind") or "").strip()
+        if match_kind in _OWNER_ONLY_MATCH_KINDS:
+            return True
+        norm_owner = normalize_bili_mid(self.config.owner_mid)
+        norm_sender = normalize_bili_mid(item.sender_mid)
+        return bool(norm_owner and norm_sender and norm_sender == norm_owner)
+
+    async def _check_non_owner_target_rate_limit(
+        self,
+        item: CommentInboxItem,
+        sender_info: Mapping[str, Any],
+    ) -> tuple[bool, str]:
+        """Enforce 24h per-video (<=2) and per-user (<=3) caps for non-owner commenters."""
+        if self.risk_hub is None:
+            return True, ""
+        if self._is_owner_sender(item, sender_info):
+            return True, ""
+        count_fn = getattr(self.store, "count_bili_replies_for_target", None)
+        if not callable(count_fn):
+            return True, ""
+
+        oid_val = max(0, int(item.oid or 0))
+        norm_sender = normalize_bili_mid(item.sender_mid)
+        user_mid_arg: int | str = int(norm_sender) if norm_sender.isdigit() else 0
+
+        video_count = 0
+        user_count = 0
+        try:
+            res = await self._maybe_await(
+                count_fn(oid=oid_val, user_mid=user_mid_arg, hours=24)
+            )
+            if isinstance(res, Mapping):
+                video_count = int(
+                    res.get("oid_count")
+                    if res.get("oid_count") is not None
+                    else (
+                        res.get("video_count")
+                        if res.get("video_count") is not None
+                        else (
+                            res.get("oid")
+                            if res.get("oid") is not None
+                            else (res.get("video") or 0)
+                        )
+                    )
+                )
+                user_count = int(
+                    res.get("user_count")
+                    if res.get("user_count") is not None
+                    else (
+                        res.get("user_mid_count")
+                        if res.get("user_mid_count") is not None
+                        else (
+                            res.get("sender_count")
+                            if res.get("sender_count") is not None
+                            else (res.get("user") or 0)
+                        )
+                    )
+                )
+            elif isinstance(res, tuple) and len(res) >= 2:
+                video_count = int(res[0] or 0)
+                user_count = int(res[1] or 0)
+            else:
+                # Scalar int API: query oid and user_mid independently
+                if oid_val > 0:
+                    v_res = await self._maybe_await(count_fn(oid=oid_val, user_mid=0, hours=24))
+                    video_count = int(v_res or 0)
+                if user_mid_arg:
+                    u_res = await self._maybe_await(count_fn(oid=0, user_mid=user_mid_arg, hours=24))
+                    user_count = int(u_res or 0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("count_bili_replies_for_target failed softly (fail-open): %s", exc)
+            return True, ""
+
+        if oid_val > 0 and video_count >= self._NON_OWNER_VIDEO_24H_LIMIT:
+            return (
+                False,
+                f"target_rate_limit:video_24h({video_count}/{self._NON_OWNER_VIDEO_24H_LIMIT})",
+            )
+        if user_mid_arg and user_count >= self._NON_OWNER_USER_24H_LIMIT:
+            return (
+                False,
+                f"target_rate_limit:user_24h({user_count}/{self._NON_OWNER_USER_24H_LIMIT})",
+            )
+        return True, ""
+
+    async def _validate_outbound_comment_safe(self, reply_text: str) -> tuple[bool, str, str]:
+        """Sanitize bare links and block empty/punctuation-only/near-duplicate outbound replies."""
+        cleaned = str(reply_text or "").strip()
+        hub = self.risk_hub
+        if hub is None:
+            return True, cleaned, ""
+        val_fn = getattr(hub, "validate_outbound_comment", None)
+        if not callable(val_fn):
+            return True, cleaned, ""
+
+        recent_texts: list[str] = []
+        list_fn = getattr(self.store, "list_recent_outbound_bili_comments", None)
+        if callable(list_fn):
+            try:
+                raw_recent = await self._maybe_await(list_fn(limit=30, hours=24))
+                if isinstance(raw_recent, (list, tuple)):
+                    recent_texts = [str(x).strip() for x in raw_recent if str(x or "").strip()]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("list_recent_outbound_bili_comments failed softly: %s", exc)
+
+        try:
+            res = await self._maybe_await(
+                val_fn(
+                    cleaned,
+                    recent_texts=recent_texts,
+                    max_chars=self.config.max_reply_chars,
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("risk_hub.validate_outbound_comment failed softly (fail-open): %s", exc)
+            return True, cleaned, ""
+
+        if not isinstance(res, Mapping):
+            return True, cleaned, ""
+
+        allowed = bool(res.get("ok", res.get("allowed", True)))
+        out_text = str(
+            res.get("text")
+            if "text" in res
+            else (res.get("sanitized_text") or res.get("cleaned_text") or cleaned)
+        ).strip()
+        stripped_urls = res.get("stripped_urls")
+        if stripped_urls:
+            logger.info(
+                "Stripped %d bare URL(s) from outbound Bilibili comment reply before posting.",
+                len(stripped_urls) if isinstance(stripped_urls, (list, tuple, set)) else 1,
+            )
+        if not allowed or not out_text:
+            reason = str(res.get("reason") or res.get("error") or "outbound_rejected").strip()
+            return False, "", reason
+        return True, out_text, ""
+
+    async def _reserve_bili_write_slot_safe(
+        self,
+        channel: str = "comment_reply",
+    ) -> tuple[bool, int | None, str]:
+        reserve_fn = getattr(self.store, "reserve_bili_write_slot", None)
+        if not callable(reserve_fn):
+            return True, None, ""
+        max_pm, max_pd = self._resolve_bili_write_budget_limits()
+        try:
+            try:
+                res = await self._maybe_await(
+                    reserve_fn(
+                        channel,
+                        max_per_minute=max_pm,
+                        max_per_day=max_pd,
+                    )
+                )
+            except TypeError:
+                res = await self._maybe_await(reserve_fn(channel))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("reserve_bili_write_slot(%s) failed softly (fail-open): %s", channel, exc)
+            return True, None, ""
+
+        if isinstance(res, tuple) and len(res) >= 3:
+            res_id = int(res[1]) if res[1] is not None else None
+            return bool(res[0]), res_id, str(res[2] or "").strip()
+        if isinstance(res, tuple) and len(res) == 2:
+            res_id = int(res[1]) if res[1] is not None else None
+            return bool(res[0]), res_id, ""
+        if isinstance(res, Mapping):
+            raw_id = res.get("reservation_id")
+            res_id = int(raw_id) if raw_id is not None else None
+            return bool(res.get("allowed", res.get("ok", True))), res_id, str(res.get("reason") or "")
+        return bool(res), None, ""
+
+    async def _refund_bili_write_slot_safe(self, reservation_id: int | None) -> None:
+        if reservation_id is None:
+            return
+        refund_fn = getattr(self.store, "refund_bili_write_slot", None)
+        if not callable(refund_fn):
+            return
+        try:
+            await self._maybe_await(refund_fn(reservation_id))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("refund_bili_write_slot(%s) failed softly: %s", reservation_id, exc)
+
+    async def _report_visibility_to_risk_hub(
+        self,
+        status: str,
+        *,
+        source: str = "comment_interact",
+        remote_state: int | None = None,
+        bvid: str = "",
+    ) -> None:
+        hub = self.risk_hub
+        if hub is None:
+            return
+        fn = getattr(hub, "record_visibility_outcome", None)
+        if not callable(fn):
+            return
+        try:
+            await self._maybe_await(
+                fn(
+                    status,
+                    source=source,
+                    remote_state=remote_state,
+                    bvid=str(bvid or ""),
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("risk_hub.record_visibility_outcome(%s) failed softly: %s", status, exc)
+
     async def _loop(self) -> None:
         # Brief initial delay after startup before first poll
         try:
@@ -989,14 +1569,25 @@ class BilibiliCommentInteractor:
 
         while self._running and self.config.enabled:
             try:
-                await self.run_once(respect_role_gate=True, dry_run=False)
+                run_res = await self.run_once(respect_role_gate=True, dry_run=False)
+                if isinstance(run_res, Mapping) and str(run_res.get("status") or "") in (
+                    "ok",
+                    "no_actionable_items",
+                    "deferred_by_role_gate",
+                ):
+                    await self._maybe_relax_comment_poll_floor()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("BilibiliCommentInteractor loop error: %s", exc)
             base_m = max(5, int(self._next_recheck_minutes or self.config.poll_interval_minutes))
-            jitter = random.uniform(-0.1, 0.1) * base_m * 60.0
-            sleep_s = max(60.0, base_m * 60.0 + jitter)
+            base_s = max(60.0, float(base_m) * 60.0)
+            eff_s = await self._resolve_risk_hub_poll_interval(base_s)
+            if eff_s > base_s:
+                sleep_s = eff_s + random.uniform(0.0, 0.1) * eff_s
+            else:
+                jitter = random.uniform(-0.1, 0.1) * eff_s
+                sleep_s = max(60.0, eff_s + jitter)
             try:
                 await self._sleep(sleep_s)
             except asyncio.CancelledError:
@@ -1111,7 +1702,200 @@ class BilibiliCommentInteractor:
             pass
         return await asyncio.wait_for(watch_fn(target, **kwargs), timeout=total_s)
 
-    async def _resolve_video_grounding(self, item: CommentInboxItem) -> dict[str, Any]:
+    def _decision_client_ready_for_comment_gate(self) -> Any | None:
+        dc = getattr(self, "decision_client", None)
+        if dc is None or not callable(getattr(dc, "ask_batch", None)):
+            return None
+        avail_fn = getattr(dc, "is_available_for", None)
+        if callable(avail_fn):
+            try:
+                if not avail_fn("comment_gate"):
+                    return None
+            except Exception:
+                return None
+        return dc
+
+    async def _peek_cached_video_digest(self, media_key: str) -> tuple[bool, str]:
+        """Zero-network SQLite check to see whether a video digest is already cached."""
+        if not media_key:
+            return False, ""
+        get_cached = getattr(self.store, "get_cached_digest", None)
+        if not callable(get_cached):
+            return False, ""
+        try:
+            cached = await get_cached(media_key, ttl_seconds=7 * 86_400)
+            if cached is not None:
+                title = str(getattr(cached, "title_or_desc", "") or "").strip()
+                return True, title
+        except Exception:
+            pass
+        return False, ""
+
+    async def _evaluate_comment_pre_gate(
+        self,
+        *,
+        platform: str,
+        feed_kind: str,
+        content: str,
+        parent_content: str,
+        video_title: str,
+        media_key: str,
+        has_video_target: bool,
+        sender_info: Mapping[str, Any],
+        persona_prompt: str,
+    ) -> _CommentPreGateResult | None:
+        """Run 1-batch `comment_gate` decision BEFORE 60s video watching, web search, and compose LLM."""
+        dc = self._decision_client_ready_for_comment_gate()
+        if dc is None:
+            return None
+
+        has_cached, cached_title = await self._peek_cached_video_digest(media_key)
+        eff_title = str(video_title or cached_title or "").strip()[:160]
+        match_kind = str(sender_info.get("match_kind") or "").strip()
+        is_trusted = match_kind in _OWNER_TRUSTED_MATCH_KINDS
+        is_owner = match_kind in _OWNER_ONLY_MATCH_KINDS
+        sender_relation = (
+            "owner_or_bound"
+            if is_owner
+            else ("whitelist" if is_trusted else "stranger")
+        )
+
+        state: dict[str, Any] = {
+            "platform": platform,
+            "feed_kind": feed_kind,
+            "sender_relation": sender_relation,
+            "is_trusted_sender": is_trusted,
+            "video_title": eff_title,
+            "incoming_comment": str(content or "").strip()[:400],
+            "has_cached_video_summary": has_cached,
+        }
+        if parent_content:
+            state["parent_comment"] = str(parent_content).strip()[:240]
+        persona_brief = " ".join(str(persona_prompt or "").split()).strip()[:260]
+        if persona_brief:
+            state["persona_brief"] = persona_brief
+
+        questions: dict[str, Any] = {
+            "should_reply": BooleanQuestionSpec(
+                instructions=(
+                    "判断这条评论区 @ 或回复是否值得角色自然回应。"
+                    "真：友好互动、正常闲聊、讨论视频、真诚提问，或主人/白名单好友打招呼；"
+                    "假：广告引流、恶意引战抬杠、辱骂挑衅、或路人无意义刷屏水评。"
+                )
+            ),
+            "comment_intent": ChoiceQuestionSpec(
+                instructions="对这条评论的互动意图进行最准确分类。",
+                options=_COMMENT_INTENT_OPTIONS,
+            ),
+        }
+        if self.config.watch_video_before_reply and not has_cached and has_video_target:
+            questions["needs_full_video_watch"] = BooleanQuestionSpec(
+                instructions=(
+                    "判断是否必须完整观看这条视频的画面/口播细节才能自然回复这条评论。"
+                    "真：评论提到了视频具体画面、剧情细节、梗点或需要看完视频内容才能接话；"
+                    "假：纯寒暄打招呼、简单附和、或仅围绕上一条评论/标题即可自然回复，无需看整条视频。"
+                )
+            )
+        if self.config.web_search_enabled:
+            questions["needs_web_search"] = BooleanQuestionSpec(
+                instructions=(
+                    "判断回复这条评论是否真正需要联网搜索外部事实信息。"
+                    "真：明确询问客观事实、近期新闻事件、专业知识或生僻网络热梗出处；"
+                    "假：日常寒暄、情感反问（如“你也喜欢吗？”）、观点闲聊或仅需结合视频本身回应。"
+                )
+            )
+
+        batch = await dc.ask_batch(
+            scene="comment_gate",
+            state=state,
+            questions=questions,
+            timeout_s=5.0,
+        )
+        if batch is None:
+            return None
+
+        reply_prob = batch.bool_prob("should_reply")
+        watch_prob = batch.bool_prob("needs_full_video_watch")
+        web_prob = batch.bool_prob("needs_web_search")
+        intent = str(batch.choice("comment_intent") or "").strip()
+        intent_probs = batch.choice_probs("comment_intent")
+        intent_ans = batch.answers.get("comment_intent")
+        intent_conf = (
+            intent_probs[intent]
+            if intent in intent_probs
+            else (
+                float(intent_ans.probability)
+                if intent_ans is not None and intent_ans.probability is not None
+                else 0.0
+            )
+        )
+
+        # 1. High-confidence spam/ad skip (all senders)
+        if intent == "spam_or_ad" and intent_conf >= 0.70:
+            return _CommentPreGateResult(
+                should_reply=False,
+                skip_reason=f"decision_gate:spam_or_ad({intent_conf:.2f})",
+                allow_video_watch=False,
+                web_search_override=False,
+                comment_intent=intent,
+                provider_id=batch.provider_id,
+                should_reply_prob=reply_prob,
+                needs_watch_prob=watch_prob,
+                needs_web_prob=web_prob,
+            )
+
+        # 2. High-confidence bait/troll skip (never mis-block bound/owner playful banter)
+        if intent == "bait_or_troll" and not is_owner and intent_conf >= 0.75:
+            return _CommentPreGateResult(
+                should_reply=False,
+                skip_reason=f"decision_gate:bait_or_troll({intent_conf:.2f})",
+                allow_video_watch=False,
+                web_search_override=False,
+                comment_intent=intent,
+                provider_id=batch.provider_id,
+                should_reply_prob=reply_prob,
+                needs_watch_prob=watch_prob,
+                needs_web_prob=web_prob,
+            )
+
+        # 3. Asymmetric should_reply threshold (owner/whitelist low floor 0.25 vs stranger 0.58)
+        reply_threshold = 0.25 if is_trusted else 0.58
+        if reply_prob is not None and reply_prob < reply_threshold:
+            return _CommentPreGateResult(
+                should_reply=False,
+                skip_reason=f"decision_gate:low_reply_value({reply_prob:.2f}<{reply_threshold:.2f})",
+                allow_video_watch=False,
+                web_search_override=False,
+                comment_intent=intent,
+                provider_id=batch.provider_id,
+                should_reply_prob=reply_prob,
+                needs_watch_prob=watch_prob,
+                needs_web_prob=web_prob,
+            )
+
+        allow_watch = True
+        if watch_prob is not None and watch_prob <= 0.35:
+            allow_watch = False
+        web_override = (web_prob >= 0.55) if web_prob is not None else None
+
+        return _CommentPreGateResult(
+            should_reply=True,
+            skip_reason="",
+            allow_video_watch=allow_watch,
+            web_search_override=web_override,
+            comment_intent=intent,
+            provider_id=batch.provider_id,
+            should_reply_prob=reply_prob,
+            needs_watch_prob=watch_prob,
+            needs_web_prob=web_prob,
+        )
+
+    async def _resolve_video_grounding(
+        self,
+        item: CommentInboxItem,
+        *,
+        allow_watch: bool = True,
+    ) -> dict[str, Any]:
         """Ground reply in video content AND deterministic video ownership (`up_mid` vs `self_mid`)."""
         self_mid = normalize_bili_mid(
             getattr(getattr(self.comment_client, "auth", None), "self_mid", 0)
@@ -1155,7 +1939,7 @@ class BilibiliCommentInteractor:
                         pass
 
         # 2. If enabled and not cached, watch via watch_service
-        if digest is None and self.config.watch_video_before_reply and target:
+        if allow_watch and digest is None and self.config.watch_video_before_reply and target:
             watch_fn = (
                 getattr(self.watch_service, "watch_ref", None)
                 if self.watch_service is not None
@@ -1263,7 +2047,7 @@ class BilibiliCommentInteractor:
             except Exception as exc:
                 logger.debug("comment_context record_watch_taste skipped: %s", exc)
 
-        if self.config.record_to_companion:
+        if self.config.record_to_companion and getattr(digest, "worth_companion_memory", None) is not False:
             comp_fn = getattr(self.bridge, "record_watch_to_companion", None)
             if callable(comp_fn):
                 optional: dict[str, Any] = {
@@ -1374,6 +2158,7 @@ class BilibiliCommentInteractor:
         tone_hint: str,
         video_grounding: Mapping[str, Any],
         sender_info: Mapping[str, Any],
+        web_search_override: bool | None = None,
     ) -> tuple[str, str, str, str, str]:
         """Call AstrBot conversation LLM to decide `reply|skip` and compose an in-character reply.
 
@@ -1513,7 +2298,12 @@ class BilibiliCommentInteractor:
         else:
             user_parts.append("（未获取到该视频的详细画面内容，仅知标题与评论文本。）")
 
-        if self.config.web_search_enabled and _needs_web_search(item.content, video_title):
+        want_web_search = (
+            web_search_override
+            if web_search_override is not None
+            else _needs_web_search(item.content, video_title)
+        )
+        if self.config.web_search_enabled and want_web_search:
             search_query = _build_web_search_query(item.content, video_title)
             search_bullets = await self._run_comment_web_search(search_query)
             if search_bullets:
@@ -1541,13 +2331,56 @@ class BilibiliCommentInteractor:
                     + "\n</recent_private_chat_context>"
                 )
 
-        resp = await asyncio.wait_for(
-            llm_generate(
-                chat_provider_id=provider_id,
-                prompt="\n\n".join(user_parts),
-                system_prompt=system_prompt,
-            ),
-            timeout=float(self.config.compose_timeout_s),
+        recorder = getattr(self, "usage_recorder", None) or getattr(self, "store", None)
+        bvid = str(getattr(item, "bvid", "") or "").strip()
+        bili_mkey = f"bilibili:{bvid}" if bvid else ""
+        bili_meta = {
+            "feed_kind": str(getattr(item, "feed_kind", "") or ""),
+            "is_bound": bool(is_bound),
+            "provider_source": str(provider_source or ""),
+        }
+        t0 = time.perf_counter()
+        try:
+            resp = await asyncio.wait_for(
+                llm_generate(
+                    chat_provider_id=provider_id,
+                    prompt="\n\n".join(user_parts),
+                    system_prompt=system_prompt,
+                ),
+                timeout=float(self.config.compose_timeout_s),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
+            await _safe_record_llm_call(
+                recorder,
+                scene="bili_comment_reply",
+                call_kind="llm",
+                provider_id=provider_id,
+                model_name=_resolve_llm_model_name(ctx, provider_id),
+                response=None,
+                latency_ms=latency_ms,
+                status="error",
+                error_type=type(exc).__name__,
+                platform="bilibili",
+                media_key=bili_mkey,
+                meta=bili_meta,
+            )
+            raise
+        latency_ms = int(round((time.perf_counter() - t0) * 1000))
+        await _safe_record_llm_call(
+            recorder,
+            scene="bili_comment_reply",
+            call_kind="llm",
+            provider_id=provider_id,
+            model_name=_resolve_llm_model_name(ctx, provider_id, resp=resp),
+            response=resp,
+            latency_ms=latency_ms,
+            status="ok",
+            platform="bilibili",
+            media_key=bili_mkey,
+            meta=bili_meta,
         )
         raw_text = str(getattr(resp, "completion_text", None) or "").strip()
         decision, reply_text, reason = parse_comment_reply_json(
@@ -1555,6 +2388,152 @@ class BilibiliCommentInteractor:
             max_chars=self.config.max_reply_chars,
         )
         return decision, reply_text, reason, provider_id, provider_source
+
+    @staticmethod
+    def _coerce_optional_int(raw: Any) -> int | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    async def _inspect_target_comment_safe(
+        self,
+        item: CommentInboxItem,
+    ) -> dict[str, Any] | None:
+        """Pre-flight check whether the incoming Bilibili comment is still publicly visible (fail-open)."""
+        inspect_fn = getattr(self.comment_client, "inspect_target_comment", None)
+        if not callable(inspect_fn):
+            return None
+        try:
+            res = inspect_fn(
+                oid=item.oid,
+                rpid=item.rpid,
+                reply_type=item.reply_type,
+                root_id=item.root_id,
+            )
+            if inspect.isawaitable(res):
+                res = await res
+            return dict(res) if isinstance(res, Mapping) else None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Pre-flight inspect_target_comment failed for rpid=%s (fail-open): %s",
+                item.rpid,
+                exc,
+            )
+            return None
+
+    @classmethod
+    def _format_target_hidden_reason(cls, inspect_res: Mapping[str, Any]) -> str:
+        code = cls._coerce_optional_int(inspect_res.get("code"))
+        remote_state = cls._coerce_optional_int(inspect_res.get("remote_state"))
+        reason_key = str(inspect_res.get("reason") or "").strip().lower()
+        if code in (12006, 12022) or reason_key == "deleted_or_hidden":
+            code_tag = code if code is not None else 12006
+            return f"原评论已删除或仅作者可见（code={code_tag}），已跳过看片与回复"
+        if remote_state == 17 or reason_key == "shadow_hidden":
+            st_tag = remote_state if remote_state is not None else 17
+            return f"原评论被系统隐藏仅作者可见（state={st_tag}），已跳过看片与回复"
+        if remote_state == 11 or reason_key == "under_review":
+            return "原评论正在审核中（state=11），暂跳过看片与回复"
+        return f"原评论当前不可见（{reason_key or 'hidden'}），已跳过看片与回复"
+
+    async def _post_comment_reply_safe(
+        self,
+        item: CommentInboxItem,
+        reply_text: str,
+    ) -> dict[str, Any]:
+        """Call `comment_client.post_comment_reply` forwarding `bvid` when supported."""
+        post_fn = self.comment_client.post_comment_reply
+        pass_bvid = False
+        if item.bvid:
+            try:
+                sig = inspect.signature(post_fn)
+                pass_bvid = "bvid" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                pass_bvid = False
+        if pass_bvid:
+            try:
+                res = await post_fn(item, reply_text, bvid=item.bvid)
+                return dict(res) if isinstance(res, Mapping) else {}
+            except TypeError:
+                pass
+        res = await post_fn(item, reply_text)
+        return dict(res) if isinstance(res, Mapping) else {}
+
+    @classmethod
+    def _classify_t0_reply_visibility(
+        cls,
+        post_res: Mapping[str, Any],
+    ) -> tuple[str, int | None, str]:
+        """Derive T+0 visibility status from `/x/v2/reply/add` response fields."""
+        posted_rpid = cls._coerce_optional_int(post_res.get("rpid")) or 0
+        reply_state = cls._coerce_optional_int(post_res.get("reply_state"))
+        reply_invisible = bool(post_res.get("reply_invisible"))
+        reply_folded = bool(post_res.get("reply_folded"))
+
+        if reply_state == 17 or reply_invisible or (reply_state is not None and reply_state not in (0, 11)):
+            eff_state = reply_state if reply_state is not None else (17 if reply_invisible else None)
+            detail = f"t0:reply_add(state={eff_state},invisible={int(reply_invisible)})"
+            return "shadow_hidden", eff_state, detail
+        if reply_state == 11:
+            return "under_review", 11, "t0:reply_add(state=11)"
+        if reply_folded:
+            eff_state = reply_state if reply_state is not None else 0
+            return "folded", eff_state, f"t0:reply_add(state={eff_state},folded=1)"
+        if posted_rpid > 0:
+            detail = (
+                f"t0:reply_add(state={reply_state})"
+                if reply_state is not None
+                else "t0:reply_add(awaiting_verify)"
+            )
+            return "pending", reply_state, detail
+        return "", reply_state, ""
+
+    async def _schedule_interaction_verification_safe(
+        self,
+        *,
+        source_rpid: int,
+        oid: int,
+        posted_rpid: int,
+        reply_type: int,
+        root_rpid: int,
+        bvid: str,
+    ) -> bool:
+        """Schedule asynchronous CP1+CP2 interaction visibility verification (fail-open)."""
+        if int(posted_rpid or 0) <= 0 or self.comment_verifier is None:
+            return False
+        sched_fn = getattr(self.comment_verifier, "schedule_interaction_verification", None)
+        if not callable(sched_fn):
+            return False
+        try:
+            res = sched_fn(
+                source_rpid=int(source_rpid),
+                oid=int(oid),
+                posted_rpid=int(posted_rpid),
+                reply_type=int(reply_type or 1),
+                root_rpid=int(root_rpid or 0),
+                bvid=str(bvid or ""),
+                platform="bilibili",
+            )
+            if inspect.isawaitable(res):
+                res = await res
+            return bool(res)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Scheduling interaction visibility verification failed for source_rpid=%s posted_rpid=%s: %s",
+                source_rpid,
+                posted_rpid,
+                exc,
+            )
+            return False
 
     async def _safe_record_interaction(
         self,
@@ -1567,8 +2546,30 @@ class BilibiliCommentInteractor:
         companion_umo: str = "",
         bound_user_label: str = "",
         provider_used: str = "",
+        reply_type: int | None = None,
+        root_rpid: int | None = None,
+        posted_rpid: int | None = None,
+        visibility_status: str = "",
+        remote_state: int | None = None,
+        visibility_checked_at: float | None = None,
+        visibility_detail: str = "",
     ) -> None:
         fn = self.store.record_comment_interaction
+        eff_reply_type = int(item.reply_type or 1) if reply_type is None else int(reply_type)
+        eff_root_rpid = (
+            int(item.root_id or item.rpid or 0)
+            if root_rpid is None
+            else max(0, int(root_rpid))
+        )
+        vis_kwargs: dict[str, Any] = {
+            "reply_type": eff_reply_type,
+            "root_rpid": eff_root_rpid,
+            "posted_rpid": max(0, int(posted_rpid or 0)),
+            "visibility_status": str(visibility_status or "").strip()[:32],
+            "remote_state": self._coerce_optional_int(remote_state),
+            "visibility_checked_at": float(visibility_checked_at or 0.0),
+            "visibility_detail": str(visibility_detail or "").strip()[:240],
+        }
         kwargs: dict[str, Any] = {
             "feed_kind": item.feed_kind,
             "oid": item.oid,
@@ -1583,7 +2584,14 @@ class BilibiliCommentInteractor:
             "companion_umo": companion_umo,
             "bound_user_label": bound_user_label,
             "provider_used": provider_used,
+            **vis_kwargs,
         }
+        try:
+            await fn(item.rpid, **kwargs)
+            return
+        except TypeError:
+            for k in vis_kwargs:
+                kwargs.pop(k, None)
         try:
             await fn(item.rpid, **kwargs)
         except TypeError:
@@ -1641,6 +2649,7 @@ class BilibiliCommentInteractor:
                 "fetched_count": 0,
                 "actionable_count": 0,
                 "replied_count": 0,
+                "reconciled_count": 0,
                 "skipped_count": 0,
                 "failed_count": 0,
                 "gate": None,
@@ -1651,6 +2660,27 @@ class BilibiliCommentInteractor:
             # 1. Check Bilibili login
             if not self.comment_client.auth.is_logged_in():
                 summary["status"] = "not_logged_in"
+                self._last_result = summary
+                return summary
+
+            # 1.5 Check BilibiliRiskHub emergency read-only & account cooldown BEFORE polling/LLM
+            ro_active, ro_reason = await self._check_risk_hub_emergency_read_only()
+            if ro_active:
+                summary["status"] = "emergency_read_only"
+                summary["reason"] = ro_reason or "已开启 B 站紧急只读模式，暂停评论区互动"
+                self._last_result = summary
+                return summary
+
+            cd_active, cd_rem_s, cd_reason = await self._check_risk_hub_cooling_down("comment_poll")
+            if cd_active:
+                summary["status"] = "risk_cooldown"
+                summary["reason"] = cd_reason or "B 站账号风控冷却中，暂缓评论区巡检"
+                summary["cooldown_remaining_s"] = round(cd_rem_s, 1)
+                self._next_recheck_minutes = max(
+                    self.config.poll_interval_minutes,
+                    int((cd_rem_s + 59.0) // 60.0),
+                )
+                summary["next_recheck_minutes"] = self._next_recheck_minutes
                 self._last_result = summary
                 return summary
 
@@ -1713,11 +2743,254 @@ class BilibiliCommentInteractor:
                 else max(3600.0, float(self.config.max_item_age_hours) * 3600.0)
             )
             actionable: list[tuple[CommentInboxItem, dict[str, Any]]] = []
+            pending_map = await self._load_pending_reconcile()
+            pending_dirty = False
+            reconcile_retry_map: dict[int, dict[str, Any]] = {}
 
             for item in merged:
                 norm_sender = normalize_bili_mid(item.sender_mid)
                 if self_mid_str and norm_sender == self_mid_str:
                     continue
+
+                pending_rec = pending_map.get(item.rpid)
+                if pending_rec is not None:
+                    sender_info = self._resolve_sender_identity(item.sender_mid)
+                    bound_umo_p = str(
+                        pending_rec.get("companion_umo") or sender_info.get("companion_umo") or ""
+                    ).strip()
+                    bound_uid_p = str(sender_info.get("companion_user_id") or "").strip()
+                    bound_label_p = str(
+                        pending_rec.get("bound_user_label") or sender_info.get("user_label") or ""
+                    ).strip()
+                    saved_reply_text = str(pending_rec.get("reply_text") or "")
+                    saved_reason = str(pending_rec.get("reason") or "reconciled")
+                    saved_provider = str(pending_rec.get("provider_used") or "")
+
+                    if dry_run:
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "pending_reconcile",
+                                "reason": "dry_run_pending_reconcile",
+                                "matched_companion_user": bound_label_p,
+                                "provider_used": saved_provider,
+                                "provider_source": "reconcile",
+                                "persona_name": "",
+                            }
+                        )
+                        continue
+
+                    probe = await self._reconcile_pending_reply(
+                        item, pending_rec, self_mid=self_mid_str
+                    )
+                    if probe.get("checked") and probe.get("found"):
+                        # Verified reply already exists on Bilibili — mark replied, NEVER repost!
+                        pending_map.pop(item.rpid, None)
+                        pending_dirty = True
+                        summary["reconciled_count"] += 1
+                        summary["replied_count"] += 1
+                        rec_posted_rpid = int(probe.get("rpid") or 0)
+                        rec_root_rpid = int(
+                            pending_rec.get("root_id") or item.root_id or item.rpid or 0
+                        )
+                        rec_state = self._coerce_optional_int(
+                            probe.get("remote_state")
+                            if "remote_state" in probe
+                            else probe.get("state")
+                        )
+                        rec_invisible = bool(probe.get("invisible"))
+                        now_rec = float(self._clock())
+                        if rec_state == 17 or rec_invisible or (rec_state is not None and rec_state not in (0, 11)):
+                            rec_vis_status = "shadow_hidden"
+                            rec_vis_checked = now_rec
+                            rec_vis_detail = f"reconcile:state={rec_state},invisible={int(rec_invisible)}"
+                        elif rec_state == 11:
+                            rec_vis_status = "under_review"
+                            rec_vis_checked = now_rec
+                            rec_vis_detail = "reconcile:state=11"
+                        elif rec_posted_rpid > 0:
+                            rec_vis_status = "pending"
+                            rec_vis_checked = 0.0
+                            rec_vis_detail = "reconcile:awaiting_verify"
+                        else:
+                            rec_vis_status = ""
+                            rec_vis_checked = 0.0
+                            rec_vis_detail = ""
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "posted_rpid": rec_posted_rpid,
+                                "root_rpid": rec_root_rpid,
+                                "bvid": item.bvid,
+                                "sender_name": item.sender_name,
+                                "reply_text": saved_reply_text or str(probe.get("matched_text") or ""),
+                                "decision": "reconciled_reply",
+                                "reason": f"reconciled:{saved_reason}",
+                                "visibility_status": rec_vis_status,
+                                "remote_state": rec_state,
+                                "visibility_detail": rec_vis_detail,
+                                "matched_companion_user": bound_label_p,
+                                "provider_used": saved_provider,
+                                "provider_source": "reconcile",
+                                "persona_name": "",
+                            }
+                        )
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text=saved_reply_text or str(probe.get("matched_text") or ""),
+                            decision="reply",
+                            reason=f"reconciled:{saved_reason}",
+                            created_at=now_rec,
+                            companion_umo=bound_umo_p,
+                            bound_user_label=bound_label_p,
+                            provider_used=saved_provider,
+                            reply_type=item.reply_type,
+                            root_rpid=rec_root_rpid,
+                            posted_rpid=rec_posted_rpid,
+                            visibility_status=rec_vis_status,
+                            remote_state=rec_state,
+                            visibility_checked_at=rec_vis_checked,
+                            visibility_detail=rec_vis_detail,
+                        )
+                        if rec_vis_status == "shadow_hidden":
+                            logger.warning(
+                                "Reconciled Bilibili reply flagged shadow_hidden (source_rpid=%s, posted_rpid=%s, bvid=%s, state=%s)",
+                                item.rpid,
+                                rec_posted_rpid,
+                                item.bvid,
+                                rec_state,
+                            )
+                            await self._report_visibility_to_risk_hub(
+                                "shadow_hidden",
+                                source="comment_interact",
+                                remote_state=rec_state,
+                                bvid=item.bvid,
+                            )
+                        elif not dry_run and rec_posted_rpid > 0 and rec_vis_status in ("pending", "under_review", "folded"):
+                            await self._schedule_interaction_verification_safe(
+                                source_rpid=item.rpid,
+                                oid=item.oid,
+                                posted_rpid=rec_posted_rpid,
+                                reply_type=item.reply_type,
+                                root_rpid=rec_root_rpid,
+                                bvid=item.bvid,
+                            )
+                            if rec_vis_status == "pending" and rec_state == 0 and self.comment_verifier is None:
+                                await self._report_visibility_to_risk_hub(
+                                    "visible",
+                                    source="comment_interact",
+                                    remote_state=0,
+                                    bvid=item.bvid,
+                                )
+                        if self.config.record_to_companion and rec_vis_status != "shadow_hidden":
+                            await self._safe_writeback_to_companion(
+                                item,
+                                saved_reply_text or str(probe.get("matched_text") or ""),
+                                user_id=bound_uid_p,
+                                umo=bound_umo_p,
+                                bound_user_label=bound_label_p,
+                            )
+                        continue
+
+                    if probe.get("checked") and probe.get("permanent_gone"):
+                        pending_map.pop(item.rpid, None)
+                        pending_dirty = True
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "skip",
+                                "reason": "reconcile_target_gone",
+                                "matched_companion_user": bound_label_p,
+                                "provider_used": saved_provider,
+                                "provider_source": "reconcile",
+                                "persona_name": "",
+                            }
+                        )
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="skip",
+                            reason="reconcile_target_gone",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo_p,
+                            bound_user_label=bound_label_p,
+                            provider_used=saved_provider,
+                        )
+                        continue
+
+                    if not probe.get("checked"):
+                        # Probe failed (network/risk/cooldown): conservatively hold pending, NEVER blind-repost!
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "pending_reconcile",
+                                "reason": f"reconcile_probe_failed:{probe.get('error') or 'unknown'}",
+                                "matched_companion_user": bound_label_p,
+                                "provider_used": saved_provider,
+                                "provider_source": "reconcile",
+                                "persona_name": "",
+                            }
+                        )
+                        continue
+
+                    # Verified NOT present on Bilibili (`checked=True, found=False`).
+                    retry_count = int(pending_rec.get("retry_count") or 0)
+                    if retry_count >= self._MAX_UNCERTAIN_RECONCILE_RETRIES:
+                        pending_map.pop(item.rpid, None)
+                        pending_dirty = True
+                        summary["failed_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "failed",
+                                "reason": "reconcile_retry_exhausted",
+                                "matched_companion_user": bound_label_p,
+                                "provider_used": saved_provider,
+                                "provider_source": "reconcile",
+                                "persona_name": "",
+                            }
+                        )
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="failed",
+                            reason="reconcile_retry_exhausted",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo_p,
+                            bound_user_label=bound_label_p,
+                            provider_used=saved_provider,
+                        )
+                        continue
+
+                    if not age_unlimited and item.event_time > 0 and (now_ts - float(item.event_time)) > max_age_s:
+                        pending_map.pop(item.rpid, None)
+                        pending_dirty = True
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="skip",
+                            reason="reconcile_expired",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo_p,
+                            bound_user_label=bound_label_p,
+                            provider_used=saved_provider,
+                        )
+                        continue
+                    if not sender_info["in_scope"]:
+                        pending_map.pop(item.rpid, None)
+                        pending_dirty = True
+                        continue
+                    reconcile_retry_map[item.rpid] = dict(pending_rec)
+                    actionable.append((item, sender_info))
+                    continue
+
                 if await self.store.is_comment_handled(item.rpid):
                     continue
                 if not age_unlimited and item.event_time > 0 and (now_ts - float(item.event_time)) > max_age_s:
@@ -1753,9 +3026,12 @@ class BilibiliCommentInteractor:
                     continue
                 actionable.append((item, sender_info))
 
+            if pending_dirty:
+                await self._save_pending_reconcile(pending_map)
+
             summary["actionable_count"] = len(actionable)
             if not actionable:
-                summary["status"] = "no_actionable_items"
+                summary["status"] = "ok" if summary["reconciled_count"] > 0 else "no_actionable_items"
                 self._next_recheck_minutes = self.config.poll_interval_minutes
                 summary["next_recheck_minutes"] = self._next_recheck_minutes
                 self._last_result = summary
@@ -1801,57 +3077,219 @@ class BilibiliCommentInteractor:
             targets = actionable[:round_limit]
 
             for idx, (item, sender_info) in enumerate(targets):
+                ro_mid, ro_mid_reason = await self._check_risk_hub_emergency_read_only()
+                if ro_mid:
+                    summary["status"] = "emergency_read_only"
+                    summary["reason"] = ro_mid_reason or "紧急只读已触发，中止本轮剩余评论回复"
+                    break
+                cd_mid, cd_mid_rem, cd_mid_reason = await self._check_risk_hub_cooling_down("comment_reply")
+                if cd_mid:
+                    summary["status"] = "risk_cooldown"
+                    summary["reason"] = cd_mid_reason or "B 站风控冷却中，中止本轮剩余评论回复"
+                    summary["cooldown_remaining_s"] = round(cd_mid_rem, 1)
+                    break
+
                 bound_umo = str(sender_info.get("companion_umo") or "").strip()
                 bound_uid = str(sender_info.get("companion_user_id") or "").strip()
                 bound_label = str(sender_info.get("user_label") or "").strip()
+                prev_pending = reconcile_retry_map.get(item.rpid)
 
-                p_key = (bound_umo, bound_uid)
-                if p_key not in persona_cache:
-                    persona_cache[p_key] = await self._resolve_persona_for_sender(
-                        umo=bound_umo,
-                        user_id=bound_uid,
+                # Non-owner 24h per-video (<=2) & per-user (<=3) rate limit BEFORE VLM watch & LLM compose
+                if prev_pending is None:
+                    target_ok, target_limit_reason = await self._check_non_owner_target_rate_limit(
+                        item, sender_info
                     )
-                persona_prompt, persona_name = persona_cache[p_key]
-
-                video_grounding = await self._resolve_video_grounding(item)
-                await self._writeback_comment_context_watch(
-                    video_grounding, sender_info, dry_run=dry_run
-                )
-                try:
-                    decision, reply_text, reason, provider_used, provider_source = (
-                        await self._compose_reply_decision(
-                            item,
-                            persona_prompt=persona_prompt,
-                            persona_name=persona_name,
-                            role_summary=role_summary,
-                            tone_hint=tone_hint,
-                            video_grounding=video_grounding,
-                            sender_info=sender_info,
+                    if not target_ok:
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "bvid": item.bvid,
+                                "sender_name": item.sender_name,
+                                "decision": "skip",
+                                "reason": target_limit_reason,
+                                "matched_companion_user": bound_label,
+                                "provider_used": "",
+                                "provider_source": "target_rate_limit",
+                                "persona_name": "",
+                            }
                         )
+                        if not dry_run:
+                            await self._safe_record_interaction(
+                                item,
+                                reply_text="",
+                                decision="skip",
+                                reason=target_limit_reason,
+                                created_at=float(self._clock()),
+                                companion_umo=bound_umo,
+                                bound_user_label=bound_label,
+                                provider_used="",
+                            )
+                        continue
+
+                # Pre-flight target comment visibility check (Issue #51):
+                # Skip invisible/deleted/state=17 source comments BEFORE VLM watch & LLM compose!
+                if prev_pending is None and not dry_run:
+                    inspect_res = await self._inspect_target_comment_safe(item)
+                    if (
+                        inspect_res is not None
+                        and inspect_res.get("checked")
+                        and not inspect_res.get("visible", True)
+                    ):
+                        skip_reason = self._format_target_hidden_reason(inspect_res)
+                        checked_ts = float(self._clock())
+                        eff_root = int(item.root_id or item.rpid or 0)
+                        rem_state = self._coerce_optional_int(inspect_res.get("remote_state"))
+                        vis_detail = str(
+                            inspect_res.get("detail") or inspect_res.get("reason") or ""
+                        ).strip()[:240]
+                        logger.info(
+                            "Skipping Bilibili comment rpid=%s (bvid=%s): target not publicly visible (code=%s, state=%s, reason=%s)",
+                            item.rpid,
+                            item.bvid,
+                            inspect_res.get("code"),
+                            rem_state,
+                            inspect_res.get("reason"),
+                        )
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "bvid": item.bvid,
+                                "sender_name": item.sender_name,
+                                "decision": "skip",
+                                "reason": skip_reason,
+                                "visibility_status": "target_hidden",
+                                "remote_state": rem_state,
+                                "visibility_detail": vis_detail,
+                                "matched_companion_user": bound_label,
+                                "provider_used": "",
+                                "provider_source": "target_visibility_preflight",
+                                "persona_name": "",
+                            }
+                        )
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="skip",
+                            reason=skip_reason,
+                            created_at=checked_ts,
+                            companion_umo=bound_umo,
+                            bound_user_label=bound_label,
+                            provider_used="",
+                            reply_type=item.reply_type,
+                            root_rpid=eff_root,
+                            posted_rpid=0,
+                            visibility_status="target_hidden",
+                            remote_state=rem_state,
+                            visibility_checked_at=checked_ts,
+                            visibility_detail=vis_detail,
+                        )
+                        continue
+
+                if prev_pending is not None and str(prev_pending.get("reply_text") or "").strip():
+                    decision = "reply"
+                    reply_text = str(prev_pending.get("reply_text") or "").strip()
+                    reason = str(prev_pending.get("reason") or "reconcile_resend")
+                    provider_used = str(prev_pending.get("provider_used") or "")
+                    provider_source = "reconcile_retry"
+                    persona_name = str(prev_pending.get("persona_name") or "")
+                else:
+                    p_key = (bound_umo, bound_uid)
+                    if p_key not in persona_cache:
+                        persona_cache[p_key] = await self._resolve_persona_for_sender(
+                            umo=bound_umo,
+                            user_id=bound_uid,
+                        )
+                    persona_prompt, persona_name = persona_cache[p_key]
+
+                    pre_gate = await self._evaluate_comment_pre_gate(
+                        platform="bilibili",
+                        feed_kind=item.feed_kind,
+                        content=item.content,
+                        parent_content=item.parent_content,
+                        video_title=item.title,
+                        media_key=f"bilibili:{item.bvid}" if item.bvid else "",
+                        has_video_target=bool(
+                            item.business_id == 1 and (item.bvid or item.oid > 0)
+                        ),
+                        sender_info=sender_info,
+                        persona_prompt=persona_prompt,
                     )
-                except Exception as exc:
-                    logger.warning(
-                        "Comment reply composition/validation failed for rpid=%s (sender=%s): %s",
-                        item.rpid,
-                        redact_identifier(item.sender_mid),
-                        exc,
+                    if pre_gate is not None and not pre_gate.should_reply:
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "skip",
+                                "reason": pre_gate.skip_reason or "decision_gate:skip",
+                                "matched_companion_user": bound_label,
+                                "provider_used": pre_gate.provider_id,
+                                "provider_source": "decision_gate",
+                                "persona_name": persona_name,
+                            }
+                        )
+                        if not dry_run:
+                            await self._safe_record_interaction(
+                                item,
+                                decision="skip",
+                                reason=pre_gate.skip_reason or "decision_gate:skip",
+                                created_at=float(self._clock()),
+                                companion_umo=bound_umo,
+                                bound_user_label=bound_label,
+                                provider_used=pre_gate.provider_id,
+                            )
+                        continue
+
+                    allow_video_watch = pre_gate.allow_video_watch if pre_gate is not None else True
+                    web_override = pre_gate.web_search_override if pre_gate is not None else None
+                    video_grounding = await self._resolve_video_grounding(
+                        item,
+                        allow_watch=allow_video_watch,
                     )
-                    summary["failed_count"] += 1
-                    summary["items"].append(
-                        {
-                            "rpid": item.rpid,
-                            "sender_name": item.sender_name,
-                            "decision": "failed",
-                            "reason": f"compose_invalid:{type(exc).__name__}",
-                            "matched_companion_user": bound_label,
-                            "provider_used": "",
-                            "provider_source": "",
-                            "persona_name": persona_name,
-                        }
+                    await self._writeback_comment_context_watch(
+                        video_grounding, sender_info, dry_run=dry_run
                     )
-                    continue
+                    try:
+                        decision, reply_text, reason, provider_used, provider_source = (
+                            await self._compose_reply_decision(
+                                item,
+                                persona_prompt=persona_prompt,
+                                persona_name=persona_name,
+                                role_summary=role_summary,
+                                tone_hint=tone_hint,
+                                video_grounding=video_grounding,
+                                sender_info=sender_info,
+                                web_search_override=web_override,
+                            )
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Comment reply composition/validation failed for rpid=%s (sender=%s): %s",
+                            item.rpid,
+                            redact_identifier(item.sender_mid),
+                            exc,
+                        )
+                        summary["failed_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "failed",
+                                "reason": f"compose_invalid:{type(exc).__name__}",
+                                "matched_companion_user": bound_label,
+                                "provider_used": "",
+                                "provider_source": "",
+                                "persona_name": persona_name,
+                            }
+                        )
+                        continue
 
                 if decision == "skip":
+                    if prev_pending is not None:
+                        pending_map.pop(item.rpid, None)
+                        await self._save_pending_reconcile(pending_map)
                     summary["skipped_count"] += 1
                     summary["items"].append(
                         {
@@ -1877,6 +3315,42 @@ class BilibiliCommentInteractor:
                         )
                     continue
 
+                out_ok, clean_reply_text, out_reject_reason = await self._validate_outbound_comment_safe(
+                    reply_text
+                )
+                if not out_ok:
+                    if prev_pending is not None:
+                        pending_map.pop(item.rpid, None)
+                        await self._save_pending_reconcile(pending_map)
+                    skip_reason_out = f"outbound_guard:{out_reject_reason}"
+                    summary["skipped_count"] += 1
+                    summary["items"].append(
+                        {
+                            "rpid": item.rpid,
+                            "bvid": item.bvid,
+                            "sender_name": item.sender_name,
+                            "decision": "skip",
+                            "reason": skip_reason_out,
+                            "matched_companion_user": bound_label,
+                            "provider_used": provider_used,
+                            "provider_source": provider_source,
+                            "persona_name": persona_name,
+                        }
+                    )
+                    if not dry_run:
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="skip",
+                            reason=skip_reason_out,
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo,
+                            bound_user_label=bound_label,
+                            provider_used=provider_used,
+                        )
+                    continue
+                reply_text = clean_reply_text
+
                 if dry_run:
                     summary["replied_count"] += 1
                     summary["items"].append(
@@ -1896,18 +3370,56 @@ class BilibiliCommentInteractor:
                     )
                     continue
 
-                post_res = await self.comment_client.post_comment_reply(item, reply_text)
+                slot_ok, budget_reservation_id, slot_reason = await self._reserve_bili_write_slot_safe(
+                    "comment_reply"
+                )
+                if not slot_ok:
+                    summary["status"] = "write_budget_exhausted"
+                    summary["reason"] = slot_reason or "B 站全局写操作配额已满"
+                    summary["skipped_count"] += 1
+                    summary["items"].append(
+                        {
+                            "rpid": item.rpid,
+                            "bvid": item.bvid,
+                            "sender_name": item.sender_name,
+                            "decision": "skip",
+                            "reason": f"write_budget:{slot_reason or 'exhausted'}",
+                            "matched_companion_user": bound_label,
+                            "provider_used": provider_used,
+                            "provider_source": provider_source,
+                            "persona_name": persona_name,
+                        }
+                    )
+                    break
+
+                post_res = await self._post_comment_reply_safe(item, reply_text)
                 if post_res.get("ok"):
+                    if prev_pending is not None or item.rpid in pending_map:
+                        pending_map.pop(item.rpid, None)
+                        await self._save_pending_reconcile(pending_map)
+                    posted_rpid = int(post_res.get("rpid") or 0)
+                    eff_root = int(post_res.get("root_rpid") or item.root_id or item.rpid or 0)
+                    vis_status, rem_state, vis_detail = self._classify_t0_reply_visibility(post_res)
+                    now_posted = float(self._clock())
+                    checked_at = (
+                        now_posted
+                        if vis_status in ("shadow_hidden", "under_review", "folded")
+                        else 0.0
+                    )
                     summary["replied_count"] += 1
                     summary["items"].append(
                         {
                             "rpid": item.rpid,
-                            "posted_rpid": post_res.get("rpid", 0),
+                            "posted_rpid": posted_rpid,
+                            "root_rpid": eff_root,
                             "bvid": item.bvid,
                             "sender_name": item.sender_name,
                             "reply_text": reply_text,
                             "decision": "reply",
                             "reason": reason,
+                            "visibility_status": vis_status,
+                            "remote_state": rem_state,
+                            "visibility_detail": vis_detail,
                             "matched_companion_user": bound_label,
                             "provider_used": provider_used,
                             "provider_source": provider_source,
@@ -1919,12 +3431,56 @@ class BilibiliCommentInteractor:
                         reply_text=reply_text,
                         decision="reply",
                         reason=reason,
-                        created_at=float(self._clock()),
+                        created_at=now_posted,
                         companion_umo=bound_umo,
                         bound_user_label=bound_label,
                         provider_used=provider_used,
+                        reply_type=item.reply_type,
+                        root_rpid=eff_root,
+                        posted_rpid=posted_rpid,
+                        visibility_status=vis_status,
+                        remote_state=rem_state,
+                        visibility_checked_at=checked_at,
+                        visibility_detail=vis_detail,
                     )
-                    if self.config.record_to_companion:
+                    if vis_status == "shadow_hidden":
+                        logger.warning(
+                            "Bilibili reply submitted but flagged shadow_hidden at T+0 (source_rpid=%s, posted_rpid=%s, bvid=%s, state=%s); suppressing companion replied writeback.",
+                            item.rpid,
+                            posted_rpid,
+                            item.bvid,
+                            rem_state,
+                        )
+                        await self._report_visibility_to_risk_hub(
+                            "shadow_hidden",
+                            source="comment_interact",
+                            remote_state=rem_state,
+                            bvid=item.bvid,
+                        )
+                    elif not dry_run and posted_rpid > 0 and vis_status in ("pending", "under_review", "folded"):
+                        await self._schedule_interaction_verification_safe(
+                            source_rpid=item.rpid,
+                            oid=item.oid,
+                            posted_rpid=posted_rpid,
+                            reply_type=item.reply_type,
+                            root_rpid=eff_root,
+                            bvid=item.bvid,
+                        )
+                        if vis_status == "pending" and rem_state == 0 and self.comment_verifier is None:
+                            await self._report_visibility_to_risk_hub(
+                                "visible",
+                                source="comment_interact",
+                                remote_state=0,
+                                bvid=item.bvid,
+                            )
+                    elif vis_status == "visible":
+                        await self._report_visibility_to_risk_hub(
+                            "visible",
+                            source="comment_interact",
+                            remote_state=rem_state if rem_state is not None else 0,
+                            bvid=item.bvid,
+                        )
+                    if self.config.record_to_companion and vis_status != "shadow_hidden":
                         await self._safe_writeback_to_companion(
                             item,
                             reply_text,
@@ -1933,31 +3489,95 @@ class BilibiliCommentInteractor:
                             bound_user_label=bound_label,
                         )
                     if idx + 1 < len(targets):
-                        gap_s = float(self.config.min_reply_interval_s) + random.uniform(0.0, 8.0)
-                        await self._sleep(gap_s)
+                        ro_next, _ = await self._check_risk_hub_emergency_read_only()
+                        if not ro_next:
+                            gap_s = float(self.config.min_reply_interval_s) + random.uniform(0.0, 8.0)
+                            await self._sleep(gap_s)
                 else:
                     status_code = str(post_res.get("status") or "failed")
+                    err_code = str(post_res.get("code") or status_code)
                     err_msg = str(post_res.get("error") or status_code)
+                    is_uncertain = (
+                        bool(post_res.get("uncertain"))
+                        or bool(post_res.get("result_unknown"))
+                        or status_code in ("uncertain", "timeout", "result_unknown")
+                    )
+                    if not is_uncertain:
+                        await self._refund_bili_write_slot_safe(budget_reservation_id)
                     summary["failed_count"] += 1
                     summary["items"].append(
                         {
                             "rpid": item.rpid,
                             "sender_name": item.sender_name,
-                            "decision": status_code,
+                            "decision": "pending_reconcile" if is_uncertain else status_code,
                             "reason": err_msg,
+                            "uncertain": is_uncertain,
                             "matched_companion_user": bound_label,
                             "provider_used": provider_used,
                             "provider_source": provider_source,
                             "persona_name": persona_name,
                         }
                     )
-                    # Record terminal/timeout outcomes so we NEVER double-post on the next poll
-                    if status_code in ("skipped_permanent", "duplicate", "timeout"):
+                    if is_uncertain:
+                        # Outcome uncertain (timeout / stream break / HTTP 200 bad JSON):
+                        # persist pending_reconcile so next poll verifies the Bilibili thread
+                        # BEFORE ever allowing a single safe resend (Issue #43).
+                        next_retry_count = (
+                            int(prev_pending.get("retry_count") or 0) + 1
+                            if prev_pending is not None
+                            else 0
+                        )
+                        pending_map[item.rpid] = {
+                            "rpid": int(item.rpid),
+                            "oid": int(item.oid),
+                            "reply_type": int(item.reply_type),
+                            "root_id": int(item.root_id),
+                            "parent_id": int(item.parent_id),
+                            "reply_text": reply_text[:400],
+                            "reason": reason[:160],
+                            "error_code": err_code[:48],
+                            "retry_count": next_retry_count,
+                            "created_at": float(self._clock()),
+                            "companion_umo": bound_umo,
+                            "bound_user_label": bound_label,
+                            "provider_used": provider_used,
+                            "persona_name": persona_name,
+                        }
+                        await self._save_pending_reconcile(pending_map)
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text=reply_text,
+                            decision="pending_reconcile",
+                            reason=f"{status_code}:{err_code}:{err_msg}",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo,
+                            bound_user_label=bound_label,
+                            provider_used=provider_used,
+                        )
+                    elif status_code in ("skipped_permanent", "duplicate"):
+                        if prev_pending is not None or item.rpid in pending_map:
+                            pending_map.pop(item.rpid, None)
+                            await self._save_pending_reconcile(pending_map)
                         await self._safe_record_interaction(
                             item,
                             reply_text="",
                             decision="skip" if status_code == "skipped_permanent" else "failed",
                             reason=f"{status_code}:{err_msg}",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo,
+                            bound_user_label=bound_label,
+                            provider_used=provider_used,
+                        )
+                    elif prev_pending is not None:
+                        # A verified reconcile resend failed with a definite pre-send/API error:
+                        # clear pending state and record terminal failure to prevent endless retries.
+                        pending_map.pop(item.rpid, None)
+                        await self._save_pending_reconcile(pending_map)
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="failed",
+                            reason=f"reconcile_resend_failed:{status_code}:{err_msg}",
                             created_at=float(self._clock()),
                             companion_umo=bound_umo,
                             bound_user_label=bound_label,
@@ -2194,7 +3814,12 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
             )
         return base
 
-    async def _resolve_douyin_grounding(self, item: DouyinCommentInboxItem) -> dict[str, Any]:
+    async def _resolve_douyin_grounding(
+        self,
+        item: DouyinCommentInboxItem,
+        *,
+        allow_watch: bool = True,
+    ) -> dict[str, Any]:
         """Ground reply in the Douyin video content + deterministic ownership (`author uid` vs self)."""
         grounding: dict[str, Any] = {
             "prompt_block": "",
@@ -2216,7 +3841,7 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
             except Exception:
                 pass
 
-        if digest is None and self.config.watch_video_before_reply and item.aweme_id:
+        if allow_watch and digest is None and self.config.watch_video_before_reply and item.aweme_id:
             watch_fn = (
                 getattr(self.watch_service, "watch_ref", None)
                 if self.watch_service is not None
@@ -2382,6 +4007,7 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
         tone_hint: str,
         video_grounding: Mapping[str, Any],
         sender_info: Mapping[str, Any],
+        web_search_override: bool | None = None,
     ) -> tuple[str, str, str, str, str]:
         ctx = self.context
         llm_generate = getattr(ctx, "llm_generate", None) if ctx is not None else None
@@ -2484,7 +4110,12 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
         else:
             user_parts.append("（未获取到该视频的详细画面内容，仅知标题与评论文本。）")
 
-        if self.config.web_search_enabled and _needs_web_search(item.content, video_title):
+        want_web_search = (
+            web_search_override
+            if web_search_override is not None
+            else _needs_web_search(item.content, video_title)
+        )
+        if self.config.web_search_enabled and want_web_search:
             search_bullets = await self._run_comment_web_search(
                 _build_web_search_query(item.content, video_title)
             )
@@ -2509,13 +4140,56 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
                     "<recent_private_chat_context>\n" + "\n".join(turn_lines) + "\n</recent_private_chat_context>"
                 )
 
-        resp = await asyncio.wait_for(
-            llm_generate(
-                chat_provider_id=provider_id,
-                prompt="\n\n".join(user_parts),
-                system_prompt=system_prompt,
-            ),
-            timeout=float(self.config.compose_timeout_s),
+        recorder = getattr(self, "usage_recorder", None) or getattr(self, "store", None)
+        aweme_id = str(getattr(item, "aweme_id", "") or "").strip()
+        dy_mkey = f"douyin:{aweme_id}" if aweme_id else ""
+        dy_meta = {
+            "feed_kind": str(getattr(item, "feed_kind", "") or ""),
+            "is_bound": bool(is_bound),
+            "provider_source": str(provider_source or ""),
+        }
+        t0 = time.perf_counter()
+        try:
+            resp = await asyncio.wait_for(
+                llm_generate(
+                    chat_provider_id=provider_id,
+                    prompt="\n\n".join(user_parts),
+                    system_prompt=system_prompt,
+                ),
+                timeout=float(self.config.compose_timeout_s),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
+            await _safe_record_llm_call(
+                recorder,
+                scene="douyin_comment_reply",
+                call_kind="llm",
+                provider_id=provider_id,
+                model_name=_resolve_llm_model_name(ctx, provider_id),
+                response=None,
+                latency_ms=latency_ms,
+                status="error",
+                error_type=type(exc).__name__,
+                platform="douyin",
+                media_key=dy_mkey,
+                meta=dy_meta,
+            )
+            raise
+        latency_ms = int(round((time.perf_counter() - t0) * 1000))
+        await _safe_record_llm_call(
+            recorder,
+            scene="douyin_comment_reply",
+            call_kind="llm",
+            provider_id=provider_id,
+            model_name=_resolve_llm_model_name(ctx, provider_id, resp=resp),
+            response=resp,
+            latency_ms=latency_ms,
+            status="ok",
+            platform="douyin",
+            media_key=dy_mkey,
+            meta=dy_meta,
         )
         raw_text = str(getattr(resp, "completion_text", None) or "").strip()
         decision, reply_text, reason = parse_comment_reply_json(raw_text, max_chars=self.config.max_reply_chars)
@@ -2690,8 +4364,53 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
             persona_prompt, persona_name = await self._resolve_persona_for_sender(
                 umo=bound_umo, user_id=bound_uid
             )
+            pre_gate = await self._evaluate_comment_pre_gate(
+                platform="douyin",
+                feed_kind=item.feed_kind,
+                content=item.content,
+                parent_content=item.parent_content,
+                video_title=item.aweme_title,
+                media_key=item.media_key,
+                has_video_target=bool(item.aweme_id),
+                sender_info=sender_info,
+                persona_prompt=persona_prompt,
+            )
+            if pre_gate is not None and not pre_gate.should_reply:
+                skip_reason = pre_gate.skip_reason or "decision_gate:skip"
+                summary["skipped_count"] += 1
+                summary["items"].append(
+                    {
+                        "cid": item.cid,
+                        "aweme_id": item.aweme_id,
+                        "sender_name": item.sender_name,
+                        "incoming_text": item.content[:120],
+                        "reply_text": "",
+                        "decision": "skip",
+                        "reason": skip_reason,
+                        "matched_companion_user": bound_label,
+                        "provider_used": pre_gate.provider_id,
+                        "provider_source": "decision_gate",
+                        "persona_name": persona_name,
+                    }
+                )
+                if not dry_run:
+                    await self._safe_record_douyin(
+                        item,
+                        decision="skip",
+                        reason=skip_reason,
+                        companion_umo=bound_umo,
+                        bound_user_label=bound_label,
+                        provider_used=pre_gate.provider_id,
+                    )
+                return _finish("ok")
+
+            allow_video_watch = pre_gate.allow_video_watch if pre_gate is not None else True
+            web_override = pre_gate.web_search_override if pre_gate is not None else None
             try:
-                video_grounding = await self._resolve_douyin_grounding(item)
+                video_grounding = await self._resolve_douyin_grounding(
+                    item,
+                    allow_watch=allow_video_watch,
+                )
             except CaptchaError as exc:
                 await self._open_risk_circuit(f"grounding:{exc}")
                 return _finish("captcha_circuit_open", error="verification_required")
@@ -2707,6 +4426,7 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
                         tone_hint=tone_hint,
                         video_grounding=video_grounding,
                         sender_info=sender_info,
+                        web_search_override=web_override,
                     )
                 )
             except Exception as exc:

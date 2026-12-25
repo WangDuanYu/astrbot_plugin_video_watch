@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
@@ -36,8 +37,57 @@ VALID_WATCHLIST_STATES: frozenset[str] = frozenset(
 VALID_PERSONA_AFFINITIES: frozenset[str] = frozenset(
     ("", "love", "like", "neutral", "dislike")
 )
+VALID_BILIBILI_QQ_SHARE_MODES: tuple[str, ...] = (
+    "smart_video_miniapp_link",
+    "smart_miniapp_video_link",
+    "smart_video_or_link",
+    "link_only",
+    "off",
+)
+ALL_DECISION_SCENES: tuple[str, ...] = (
+    "role_gate",
+    "candidate_triage",
+    "taste_and_gate",
+    "comment_gate",
+    "memory_recall",
+    "digest_refresh",
+)
+VALID_DECISION_SCENES: frozenset[str] = frozenset(ALL_DECISION_SCENES)
 
 UNLIMITED_CAP: int = -1
+DEFAULT_MAX_DOWNLOAD_MB: int = 50
+DEFAULT_NATIVE_VIDEO_TARGET_MB: float = 9.5
+MIN_NATIVE_VIDEO_TARGET_MB: float = 2.0
+MAX_NATIVE_VIDEO_TARGET_MB: float = 14.0
+
+
+def clamp_native_video_target_mb(
+    raw: Any,
+    default: float = DEFAULT_NATIVE_VIDEO_TARGET_MB,
+) -> float:
+    """Parse and clamp `understanding.native_video_target_mb` into `[2.0, 14.0]` MB."""
+    fallback = max(
+        MIN_NATIVE_VIDEO_TARGET_MB,
+        min(MAX_NATIVE_VIDEO_TARGET_MB, float(default)),
+    )
+    if raw is None or isinstance(raw, bool):
+        return round(fallback, 2)
+    try:
+        val = float(raw)
+        if not math.isfinite(val):
+            return round(fallback, 2)
+    except (TypeError, ValueError):
+        return round(fallback, 2)
+    clamped = max(MIN_NATIVE_VIDEO_TARGET_MB, min(MAX_NATIVE_VIDEO_TARGET_MB, val))
+    return round(clamped, 2)
+
+
+def native_video_target_mb_to_bytes(
+    raw: Any,
+    default: float = DEFAULT_NATIVE_VIDEO_TARGET_MB,
+) -> int:
+    """Convert `native_video_target_mb` (clamped 2.0–14.0 MB) to decimal bytes."""
+    return int(round(clamp_native_video_target_mb(raw, default=default) * 1_000_000))
 
 
 def is_unlimited_cap(value: int | float | None) -> bool:
@@ -127,13 +177,41 @@ def format_cap_display(value: int | float | None) -> str:
         return str(value)
 
 
-def make_media_key(platform: str, media_id: str) -> str:
-    """Build canonical composite key `<platform>:<media_id>`."""
+_PAGE_SUFFIX_RE = re.compile(r":p(\d+)$", re.IGNORECASE)
+
+
+def format_scoped_media_id(media_id: str, page: int = 1) -> str:
+    """Scope a media ID with `:p<page>` for multi-page (`page > 1`) videos idempotently.
+
+    - `page <= 1`: returns stripped `media_id` unchanged (backward compatible with single-P / P1).
+    - `page > 1`: appends `:p{int(page)}` unless already carrying `:p{int(page)}` (never `:p2:p2`).
+    """
+    cleaned = str(media_id or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        eff_page = int(page or 1)
+    except (TypeError, ValueError):
+        eff_page = 1
+    if eff_page <= 1:
+        return cleaned
+    m = _PAGE_SUFFIX_RE.search(cleaned)
+    if m:
+        if int(m.group(1)) == eff_page:
+            return cleaned
+        base = cleaned[: m.start()]
+        return f"{base}:p{eff_page}"
+    return f"{cleaned}:p{eff_page}"
+
+
+def make_media_key(platform: str, media_id: str, *, page: int = 1) -> str:
+    """Build canonical composite key `<platform>:<media_id>` (with `:p<page>` when `page > 1`)."""
     plat = (platform or "douyin").strip().lower()
     mid = (media_id or "").strip()
-    if mid.startswith(f"{plat}:"):
-        return mid
-    return f"{plat}:{mid}"
+    prefix = f"{plat}:"
+    base_mid = mid[len(prefix) :] if mid.startswith(prefix) else mid
+    scoped_mid = format_scoped_media_id(base_mid, page)
+    return f"{plat}:{scoped_mid}"
 
 
 @dataclass(slots=True)
@@ -160,10 +238,15 @@ class MediaRef:
     @property
     def canonical_key(self) -> str:
         if self.media_id:
-            suffix = f":p{self.page_num}" if self.platform == "bilibili" and self.page_num > 1 else ""
-            return f"{self.platform}:{self.media_id}{suffix}"
+            scoped = (
+                format_scoped_media_id(self.media_id, self.page_num)
+                if self.platform == "bilibili" and self.page_num > 1
+                else self.media_id
+            )
+            return f"{self.platform}:{scoped}"
         if self.platform == "bilibili" and self.aid > 0:
-            return f"bilibili:av{self.aid}"
+            scoped_av = format_scoped_media_id(f"av{self.aid}", self.page_num)
+            return f"bilibili:{scoped_av}"
         return f"{self.platform}:url:{self.raw_url.strip().rstrip('/')}"
 
     @property
@@ -331,7 +414,12 @@ class VideoMedia:
 
     @property
     def media_key(self) -> str:
-        return make_media_key(self.platform, self.media_id)
+        eff_page = max(1, _safe_int(getattr(self, "page_num", 1), 1))
+        if eff_page <= 1:
+            alt_page = _safe_int(getattr(self, "page", 1), 1)
+            if alt_page > 1:
+                eff_page = alt_page
+        return make_media_key(self.platform, self.media_id, page=eff_page)
 
     @property
     def aweme_id(self) -> str:
@@ -356,7 +444,7 @@ class VideoMedia:
         if self.platform == "bilibili":
             if self.media_type == "note" and not (self.bvid or self.media_id.upper().startswith("BV")):
                 return f"https://www.bilibili.com/opus/{self.media_id}"
-            vid = self.bvid or self.media_id
+            vid = self.bvid or _PAGE_SUFFIX_RE.sub("", self.media_id)
             base = f"https://www.bilibili.com/video/{vid}"
             return f"{base}?p={self.page_num}" if self.page_num > 1 else base
         kind = "note" if self.media_type == "note" else "video"
@@ -518,6 +606,8 @@ class VideoDigest:
     digest_version: int = 1
     digest_checked_at: float | None = None
     cover_url: str = ""
+    should_share_qq: bool | None = None
+    worth_companion_memory: bool | None = None
 
     def __post_init__(self) -> None:
         if not self.media_key and self.media_id:
@@ -535,6 +625,8 @@ class VideoDigest:
         self.digest_version = max(1, _safe_int(self.digest_version, 1))
         if self.digest_checked_at is not None:
             self.digest_checked_at = _safe_optional_float(self.digest_checked_at)
+        self.should_share_qq = _safe_optional_bool(self.should_share_qq)
+        self.worth_companion_memory = _safe_optional_bool(self.worth_companion_memory)
 
     @property
     def aweme_id(self) -> str:
@@ -596,6 +688,8 @@ class VideoDigest:
             digest_version=max(1, _safe_int(data.get("digest_version"), 1)),
             digest_checked_at=_safe_optional_float(data.get("digest_checked_at")),
             cover_url=str(data.get("cover_url", "")),
+            should_share_qq=_safe_optional_bool(data.get("should_share_qq")),
+            worth_companion_memory=_safe_optional_bool(data.get("worth_companion_memory")),
         )
 
     @classmethod
@@ -740,7 +834,12 @@ class BrowseCandidate:
 
     @property
     def media_key(self) -> str:
-        return make_media_key(self.platform, self.media_id)
+        eff_page = max(1, _safe_int(getattr(self, "page_num", 1), 1))
+        if eff_page <= 1:
+            alt_page = _safe_int(getattr(self, "page", 1), 1)
+            if alt_page > 1:
+                eff_page = alt_page
+        return make_media_key(self.platform, self.media_id, page=eff_page)
 
     @property
     def aweme_id(self) -> str:
@@ -952,6 +1051,9 @@ class DmLoginResult:
     reason: str = ""
     qr_path: str = ""
     qr_url: str = ""
+    effective_headless: bool | None = None
+    dm_warning: str = ""
+    captcha_triggered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1004,6 +1106,67 @@ class BiliAccountInfo:
 
 
 @dataclass(slots=True)
+class BilibiliRiskConfig:
+    """Clean-Room Bilibili account-level risk governance settings (`bilibili_risk`)."""
+
+    auto_pause_on_risk: bool = True
+    shadow_hidden_pause_threshold: int = 2
+    write_max_per_minute: int = 8
+    write_max_per_day: int = 60
+    local_quiet_hours: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_plugin_config(cls, cfg: Mapping[str, Any] | None) -> BilibiliRiskConfig:
+        defaults = cls()
+        if not isinstance(cfg, Mapping):
+            return defaults
+        sec = cfg.get("bilibili_risk")
+        src = sec if isinstance(sec, Mapping) else cfg
+        quiet_raw = str(src.get("local_quiet_hours", defaults.local_quiet_hours) or "").strip()
+        try:
+            from .providers.bilibili.risk_hub import validate_local_quiet_hours
+
+            quiet_norm = validate_local_quiet_hours(quiet_raw)
+        except Exception:
+            quiet_norm = ""
+        day_cap = parse_cap_int(
+            src.get("write_max_per_day", defaults.write_max_per_day),
+            defaults.write_max_per_day,
+            min_positive=1,
+        )
+        return cls(
+            auto_pause_on_risk=_safe_bool(
+                src.get("auto_pause_on_risk"), defaults.auto_pause_on_risk
+            ),
+            shadow_hidden_pause_threshold=max(
+                1,
+                min(
+                    10,
+                    _safe_int(
+                        src.get("shadow_hidden_pause_threshold"),
+                        defaults.shadow_hidden_pause_threshold,
+                    ),
+                ),
+            ),
+            write_max_per_minute=max(
+                1,
+                min(
+                    30,
+                    _safe_int(
+                        src.get("write_max_per_minute"),
+                        defaults.write_max_per_minute,
+                    ),
+                ),
+            ),
+            write_max_per_day=day_cap,
+            local_quiet_hours=quiet_norm,
+        )
+
+
+@dataclass(slots=True)
 class WatchConfig:
     """Unified runtime configuration for Douyin + Bilibili extraction, understanding, and DM."""
 
@@ -1014,7 +1177,7 @@ class WatchConfig:
     frame_max_edge: int = 0
     native_video_max_duration_s: float = 120.0
     native_video_target_bytes: int = 9_500_000
-    max_download_bytes: int = 25_000_000
+    max_download_bytes: int = 50_000_000
     max_video_duration_s: float = 300.0
     max_note_images: int = 6
     comment_count: int = 8
@@ -1029,6 +1192,7 @@ class WatchConfig:
     browser_headless: bool = False
     browser_background_window: bool = True
     browser_channel: str = "msedge"
+    browser_cdp_url: str = ""
     browser_user_data_dir: str = ""
     browser_idle_close_s: float = 180.0
     browser_max_runs_before_restart: int = 20
@@ -1120,6 +1284,16 @@ class WatchConfig:
     watchlist_ttl_hours: int = 72
     watchlist_nudge_lead_hours: int = 24
     watchlist_soft_demote_expired: bool = False
+    # Decision model (AstrBot ProviderType.DECISION)
+    decision_provider_id: str = ""
+    decision_enabled_scenes: tuple[str, ...] = ALL_DECISION_SCENES
+    # Bilibili account-level risk governance (P0/P1/P2)
+    bilibili_risk: BilibiliRiskConfig = field(default_factory=BilibiliRiskConfig)
+
+    @property
+    def native_video_target_mb(self) -> float:
+        """Configured native video compression target in decimal MB."""
+        return round(max(0, int(self.native_video_target_bytes)) / 1_000_000, 2)
 
     @classmethod
     def from_mapping(cls, cfg: Mapping[str, Any] | None) -> WatchConfig:
@@ -1143,6 +1317,7 @@ class WatchConfig:
             cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
         )
         memory = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
+        decision = cfg.get("decision") if isinstance(cfg.get("decision"), Mapping) else {}
         policy = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
         network = cfg.get("network") if isinstance(cfg.get("network"), Mapping) else {}
         douyin_dm = (
@@ -1185,7 +1360,11 @@ class WatchConfig:
         if "fetch_comments" in extract and not _safe_bool(extract.get("fetch_comments"), True):
             flat["comment_count"] = 0
         if "max_video_bytes_mb" in extract and "max_download_bytes" not in flat:
-            mb_cap = parse_cap_int(extract.get("max_video_bytes_mb"), 25, min_positive=1)
+            mb_cap = parse_cap_int(
+                extract.get("max_video_bytes_mb"),
+                DEFAULT_MAX_DOWNLOAD_MB,
+                min_positive=1,
+            )
             flat["max_download_bytes"] = (
                 UNLIMITED_CAP if is_unlimited_cap(mb_cap) else mb_cap * 1_000_000
             )
@@ -1223,11 +1402,20 @@ class WatchConfig:
                 flat[dst_k] = understanding[src_k]
         if "try_native_audio" in flat and "enable_native_audio" not in flat:
             flat["enable_native_audio"] = flat["try_native_audio"]
+        if "native_video_target_mb" in understanding and "native_video_target_bytes" not in flat:
+            flat["native_video_target_bytes"] = native_video_target_mb_to_bytes(
+                understanding.get("native_video_target_mb")
+            )
+        elif "native_video_target_mb" in flat and "native_video_target_bytes" not in flat:
+            flat["native_video_target_bytes"] = native_video_target_mb_to_bytes(
+                flat.get("native_video_target_mb")
+            )
 
         # Browser
         for src_k, dst_k in (
             ("enable_browser_fallback", "browser_enabled"),
             ("channel", "browser_channel"),
+            ("cdp_url", "browser_cdp_url"),
             ("headless", "browser_headless"),
             ("background_window", "browser_background_window"),
             ("idle_close_seconds", "browser_idle_close_s"),
@@ -1298,6 +1486,12 @@ class WatchConfig:
         ):
             if key in memory and key not in flat:
                 flat[key] = memory[key]
+
+        # Decision model (AstrBot ProviderType.DECISION)
+        if "provider_id" in decision and "decision_provider_id" not in flat:
+            flat["decision_provider_id"] = decision["provider_id"]
+        if "enabled_scenes" in decision and "decision_enabled_scenes" not in flat:
+            flat["decision_enabled_scenes"] = decision["enabled_scenes"]
 
         # Policy
         if (
@@ -1373,6 +1567,13 @@ class WatchConfig:
         browse_plats = tuple(
             p.lower() for p in raw_browse_plats if p.lower() in VALID_PLATFORMS
         ) or defaults.browse_platforms
+        if "decision_enabled_scenes" in cfg and cfg["decision_enabled_scenes"] is not None:
+            decision_scenes = normalize_decision_scenes(
+                cfg["decision_enabled_scenes"],
+                default=defaults.decision_enabled_scenes,
+            )
+        else:
+            decision_scenes = defaults.decision_enabled_scenes
 
         dm_min = max(
             0.0,
@@ -1480,6 +1681,9 @@ class WatchConfig:
             ),
             browser_channel=str(
                 cfg.get("browser_channel", defaults.browser_channel) or "msedge"
+            ),
+            browser_cdp_url=_safe_cdp_url(
+                cfg.get("browser_cdp_url", defaults.browser_cdp_url)
             ),
             browser_user_data_dir=str(
                 cfg.get("browser_user_data_dir", defaults.browser_user_data_dir) or ""
@@ -1825,6 +2029,11 @@ class WatchConfig:
                 cfg.get("watchlist_soft_demote_expired"),
                 defaults.watchlist_soft_demote_expired,
             ),
+            decision_provider_id=str(
+                cfg.get("decision_provider_id", defaults.decision_provider_id) or ""
+            ).strip(),
+            decision_enabled_scenes=decision_scenes,
+            bilibili_risk=BilibiliRiskConfig.from_plugin_config(cfg),
         )
 
     @classmethod
@@ -1850,6 +2059,25 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _safe_cdp_url(value: Any) -> str:
+    """Validate optional local-loopback CDP URL fail-safely so invalid config never crashes boot."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        from .network import validate_cdp_url
+
+        return validate_cdp_url(raw)
+    except Exception as exc:
+        try:
+            from astrbot.api import logger
+
+            logger.warning("Ignoring invalid browser.cdp_url (%s): %s", type(exc).__name__, exc)
+        except Exception:
+            pass
+        return ""
+
+
 def _safe_float(value: Any, default: float = 0.0) -> float:
     if value is None or isinstance(value, bool):
         return default
@@ -1872,6 +2100,21 @@ def _safe_bool(value: Any, default: bool = False) -> bool:
     if text in ("0", "false", "no", "off"):
         return False
     return default
+
+
+def _safe_optional_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 VALID_BILIBILI_PREFERRED_QNS: tuple[int, ...] = (16, 32, 64, 80)
@@ -1924,6 +2167,25 @@ def _parse_list_or_csv(value: Any) -> list[str]:
     if isinstance(value, str):
         return [p.strip() for p in value.split(",") if p.strip()]
     return _safe_str_list(value)
+
+
+def normalize_decision_scenes(
+    value: Any,
+    *,
+    default: tuple[str, ...] = ALL_DECISION_SCENES,
+) -> tuple[str, ...]:
+    """Filter and deduplicate `decision.enabled_scenes` preserving order (explicit `[]` -> `()`)."""
+    if value is None:
+        return default
+    raw_items = _parse_list_or_csv(value) if isinstance(value, (str, list, tuple, set)) else []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw_items:
+        cleaned = str(item or "").strip().lower()
+        if cleaned in VALID_DECISION_SCENES and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return tuple(out)
 
 
 def _safe_audio_status(value: Any) -> str:

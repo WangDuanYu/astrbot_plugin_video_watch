@@ -246,6 +246,8 @@ def test_video_selftest_removed_from_llm_tools_while_command_retained() -> None:
         "rewatch_video_segment",
         "save_to_watchlist",
         "search_watched",
+        "video_comment_at_owner",
+        "video_proactive_browse",
     }
 
 
@@ -300,9 +302,9 @@ async def test_plugin_bilibili_media_headers_and_duck_facade(
         plugin._ensure_initialized = _noop_init  # type: ignore[method-assign]
 
         hdrs = await plugin.get_bilibili_media_headers(auto_refresh=True)
-        assert "FACADE_SESS" in hdrs["Cookie"]
-        assert "FACADE_RT" not in json.dumps(hdrs)
-        assert plugin._headers()["Cookie"] == hdrs["Cookie"]
+        assert "Cookie" not in hdrs and "FACADE_" not in json.dumps(hdrs)
+        assert plugin._headers() == hdrs and hdrs["User-Agent"]
+        assert "FACADE_SESS" in plugin.bili_auth.get_media_headers()["Cookie"]
 
         ok, reason = await plugin.check_cookie()
         assert ok is True and reason == "ok"
@@ -868,7 +870,9 @@ def test_conf_schema_enum_labels_readme_and_dashboard_discoverability() -> None:
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
     assert "`video_selftest()`" not in readme
     assert "7 个对话工具" not in readme
-    assert "6 个对话工具" in readme
+    assert "8 个对话工具" in readme
+    assert "`video_comment_at_owner(" in readme
+    assert "`video_proactive_browse(" in readme
     assert "/video selftest" in readme
 
     html = (repo_root / "views" / "dashboard" / "index.html").read_text(encoding="utf-8")

@@ -31,6 +31,13 @@ from .models import (
     make_media_key,
     normalize_persona_affinity,
 )
+from .usage_tracker import (
+    SCENE_CATALOG,
+    get_scene_call_kind,
+    get_scene_label,
+    sanitize_usage_meta,
+    split_model_identity,
+)
 from .web.cover_helper import normalize_cover_url
 
 RETRY_BACKOFF_SECONDS: tuple[int, ...] = (3_600, 21_600, 86_400)  # 1h, 6h, 24h
@@ -134,7 +141,34 @@ _CJK_STOP_BIGRAMS = frozenset(
     }
 )
 _BVID_EXTRACT_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
+_BVID_FLEX_RE = re.compile(
+    r"(?<![0-9A-Za-z])(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+_BILI_PAGE_SUFFIX_RE = re.compile(r":p\d+$", re.IGNORECASE)
 _AWEME_EXTRACT_RE = re.compile(r"\b(\d{15,22})\b")
+BILI_COMMENT_AT_PENDING_PREF_KEY: str = "bili_comment_at_pending_reconcile_v1"
+DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S: float = 172_800.0
+
+
+def normalize_bili_base_bvid(raw: str) -> str:
+    """Strip `bilibili:` prefix and `:pN` page suffix, extracting canonical `BV...` when present."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    match = _BVID_FLEX_RE.search(text)
+    if match:
+        token = match.group(1)
+        return "BV" + token[2:]
+    cleaned = text
+    if cleaned.lower().startswith("bilibili:"):
+        cleaned = cleaned.split(":", 1)[1].strip()
+    cleaned = _BILI_PAGE_SUFFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _escape_like_pattern(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS videos (
@@ -237,6 +271,13 @@ CREATE TABLE IF NOT EXISTS replied_comments (
     companion_umo TEXT NOT NULL DEFAULT '',
     bound_user_label TEXT NOT NULL DEFAULT '',
     provider_used TEXT NOT NULL DEFAULT '',
+    reply_type INTEGER NOT NULL DEFAULT 1,
+    root_rpid INTEGER NOT NULL DEFAULT 0,
+    posted_rpid INTEGER NOT NULL DEFAULT 0,
+    visibility_status TEXT NOT NULL DEFAULT '',
+    remote_state INTEGER,
+    visibility_checked_at REAL NOT NULL DEFAULT 0.0,
+    visibility_detail TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_replied_comments_created_at
@@ -326,6 +367,8 @@ CREATE TABLE IF NOT EXISTS comment_verifications (
 );
 CREATE INDEX IF NOT EXISTS idx_comment_verifications_created
     ON comment_verifications (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_comment_verifications_bvid
+    ON comment_verifications (bvid, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS douyin_replied_comments (
     cid TEXT PRIMARY KEY,
@@ -349,6 +392,82 @@ CREATE INDEX IF NOT EXISTS idx_douyin_replied_comments_created_at
     ON douyin_replied_comments (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_douyin_replied_comments_decision_created
     ON douyin_replied_comments (decision, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS token_usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    day_local TEXT NOT NULL,
+    hour_local TEXT NOT NULL,
+    scene TEXT NOT NULL,
+    call_kind TEXT NOT NULL DEFAULT 'llm',
+    provider_name TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    model_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ok',
+    error_type TEXT NOT NULL DEFAULT '',
+    usage_source TEXT NOT NULL DEFAULT 'unconfirmed',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_reported INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    platform TEXT NOT NULL DEFAULT '',
+    media_key TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_created
+    ON token_usage_events (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_day_scene
+    ON token_usage_events (day_local, scene);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_day_model
+    ON token_usage_events (day_local, model_key);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_hour
+    ON token_usage_events (hour_local);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_scene_created
+    ON token_usage_events (scene, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS token_usage_daily_rollups (
+    day_local TEXT NOT NULL,
+    scene TEXT NOT NULL,
+    call_kind TEXT NOT NULL DEFAULT 'llm',
+    model_key TEXT NOT NULL DEFAULT '',
+    provider_name TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_reported_calls INTEGER NOT NULL DEFAULT 0,
+    total_calls INTEGER NOT NULL DEFAULT 0,
+    ok_calls INTEGER NOT NULL DEFAULT 0,
+    error_calls INTEGER NOT NULL DEFAULT 0,
+    reported_calls INTEGER NOT NULL DEFAULT 0,
+    unconfirmed_calls INTEGER NOT NULL DEFAULT 0,
+    non_token_calls INTEGER NOT NULL DEFAULT 0,
+    latency_ms_sum INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (day_local, scene, call_kind, model_key, provider_name, model_name)
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_rollups_day
+    ON token_usage_daily_rollups (day_local DESC);
+
+CREATE TABLE IF NOT EXISTS bili_write_budget (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    day_local TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    refunded INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_bili_write_budget_created
+    ON bili_write_budget (refunded, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bili_write_budget_day
+    ON bili_write_budget (refunded, day_local);
 """
 
 _POST_MIGRATION_INDEX_SQL = """
@@ -358,6 +477,24 @@ CREATE INDEX IF NOT EXISTS idx_videos_platform_hash
     ON videos (platform, content_hash);
 CREATE INDEX IF NOT EXISTS idx_videos_digest_checked
     ON videos (state, digest_checked_at);
+CREATE INDEX IF NOT EXISTS idx_comment_verifications_bvid
+    ON comment_verifications (bvid, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_created
+    ON token_usage_events (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_day_scene
+    ON token_usage_events (day_local, scene);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_day_model
+    ON token_usage_events (day_local, model_key);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_hour
+    ON token_usage_events (hour_local);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_scene_created
+    ON token_usage_events (scene, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_usage_rollups_day
+    ON token_usage_daily_rollups (day_local DESC);
+CREATE INDEX IF NOT EXISTS idx_bili_write_budget_created
+    ON bili_write_budget (refunded, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bili_write_budget_day
+    ON bili_write_budget (refunded, day_local);
 """
 
 _VIDEOS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -386,6 +523,13 @@ _REPLIED_COMMENTS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("companion_umo", "TEXT NOT NULL DEFAULT ''"),
     ("bound_user_label", "TEXT NOT NULL DEFAULT ''"),
     ("provider_used", "TEXT NOT NULL DEFAULT ''"),
+    ("reply_type", "INTEGER NOT NULL DEFAULT 1"),
+    ("root_rpid", "INTEGER NOT NULL DEFAULT 0"),
+    ("posted_rpid", "INTEGER NOT NULL DEFAULT 0"),
+    ("visibility_status", "TEXT NOT NULL DEFAULT ''"),
+    ("remote_state", "INTEGER"),
+    ("visibility_checked_at", "REAL NOT NULL DEFAULT 0.0"),
+    ("visibility_detail", "TEXT NOT NULL DEFAULT ''"),
 )
 
 CONTENT_HASH_COLLISION_SQL = """
@@ -992,6 +1136,7 @@ class WatchStore:
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
         self._fts5_enabled: bool = False
+        self._token_usage_writes_since_prune: int = 0
 
     async def __aenter__(self) -> WatchStore:
         await self.initialize()
@@ -1645,8 +1790,7 @@ class WatchStore:
                 (clean_cover, mkey, clean_cover),
             ) as cur:
                 updated = int(cur.rowcount or 0) > 0
-            if updated:
-                await conn.commit()
+            await conn.commit()
         return updated
 
     async def mark_skipped(
@@ -2557,8 +2701,8 @@ class WatchStore:
         params.append(max(1, int(limit)))
         async with self._lock:
             conn = self._require_conn()
-            if await self._expire_stale_watchlist_locked(conn, now) > 0:
-                await conn.commit()
+            await self._expire_stale_watchlist_locked(conn, now)
+            await conn.commit()
             async with conn.execute(
                 f"SELECT * FROM watchlist {where} {order} LIMIT ?",
                 tuple(params),
@@ -2614,6 +2758,8 @@ class WatchStore:
         *,
         claim_ttl_seconds: float = 300.0,
         include_demoted_expired: bool = False,
+        platform_filter: str = "all",
+        item_matcher: Callable[[WatchlistItem], bool] | None = None,
     ) -> WatchlistItem | None:
         """Atomically claim and return the oldest unclaimed pending watchlist item.
 
@@ -2621,9 +2767,14 @@ class WatchStore:
         callers never dequeue the same item twice, while crashed/abandoned runs recover
         automatically once the lease expires. When ``include_demoted_expired`` is True,
         falls back to unclaimed expired rows sorted strictly after active pending items.
+        When ``platform_filter`` (`"douyin"` / `"bilibili"`) or ``item_matcher`` is
+        supplied, selects the oldest unclaimed matching item atomically under the same lock.
         """
         now = self._clock()
         lease_s = max(0.0, float(claim_ttl_seconds))
+        eff_plat = str(platform_filter or "all").strip().lower()
+        if eff_plat not in ("all", "douyin", "bilibili"):
+            eff_plat = "all"
         state_clause = (
             "state IN ('pending', 'expired')" if include_demoted_expired else "state = 'pending'"
         )
@@ -2634,22 +2785,55 @@ class WatchStore:
         )
         async with self._lock:
             conn = self._require_conn()
-            expired = await self._expire_stale_watchlist_locked(conn, now)
-            async with conn.execute(
-                f"""
-                SELECT * FROM watchlist
-                WHERE {state_clause}
-                  AND (claimed_until IS NULL OR claimed_until <= ?)
-                ORDER BY {order_clause}
-                LIMIT 1
-                """,
-                (now,),
-            ) as cur:
-                row = await cur.fetchone()
+            await self._expire_stale_watchlist_locked(conn, now)
+            row: Any = None
+            if eff_plat == "all" and item_matcher is None:
+                async with conn.execute(
+                    f"""
+                    SELECT * FROM watchlist
+                    WHERE {state_clause}
+                      AND (claimed_until IS NULL OR claimed_until <= ?)
+                    ORDER BY {order_clause}
+                    LIMIT 1
+                    """,
+                    (now,),
+                ) as cur:
+                    row = await cur.fetchone()
+            else:
+                async with conn.execute(
+                    f"""
+                    SELECT * FROM watchlist
+                    WHERE {state_clause}
+                      AND (claimed_until IS NULL OR claimed_until <= ?)
+                    ORDER BY {order_clause}
+                    LIMIT 100
+                    """,
+                    (now,),
+                ) as cur:
+                    rows = await cur.fetchall()
+                for cand_row in rows:
+                    cand_item = self._row_to_watchlist_item(cand_row)
+                    if item_matcher is not None:
+                        if not item_matcher(cand_item):
+                            continue
+                    elif eff_plat in ("douyin", "bilibili"):
+                        item_plat = str(cand_item.platform or "").strip().lower()
+                        if item_plat in ("douyin", "bilibili") and item_plat != eff_plat:
+                            continue
+                        if not item_plat and cand_item.target_ref:
+                            ref = cand_item.target_ref.strip()
+                            if _BVID_FLEX_RE.search(ref):
+                                if eff_plat != "bilibili":
+                                    continue
+                            elif _AWEME_EXTRACT_RE.search(ref):
+                                if eff_plat != "douyin":
+                                    continue
+                    row = cand_row
+                    break
             if row is None:
-                if expired > 0:
-                    await conn.commit()
+                await conn.commit()
                 return None
+            claimed_item = self._row_to_watchlist_item(row)
             if lease_s > 0.0:
                 claimed_until = now + lease_s
                 async with conn.execute(
@@ -2666,9 +2850,9 @@ class WatchStore:
                 await conn.commit()
                 if not claimed_ok:
                     return None
-            elif expired > 0:
+            else:
                 await conn.commit()
-            return self._row_to_watchlist_item(row)
+            return claimed_item
 
     async def mark_watchlist_state(
         self,
@@ -3302,6 +3486,13 @@ class WatchStore:
         companion_umo: str = "",
         bound_user_label: str = "",
         provider_used: str = "",
+        reply_type: int = 1,
+        root_rpid: int = 0,
+        posted_rpid: int = 0,
+        visibility_status: str = "",
+        remote_state: int | None = None,
+        visibility_checked_at: float = 0.0,
+        visibility_detail: str = "",
         created_at: float | None = None,
     ) -> bool:
         """Persist a handled Bilibili comment interaction keyed by unique `rpid`."""
@@ -3317,6 +3508,31 @@ class WatchStore:
         cleaned_umo = str(companion_umo or "").strip()[:160]
         cleaned_label = str(bound_user_label or "").strip()[:80]
         cleaned_prov = str(provider_used or "").strip()[:160]
+        try:
+            eff_reply_type = max(1, int(reply_type or 1))
+        except (TypeError, ValueError):
+            eff_reply_type = 1
+        try:
+            eff_root_rpid = max(0, int(root_rpid or 0))
+        except (TypeError, ValueError):
+            eff_root_rpid = 0
+        try:
+            eff_posted_rpid = max(0, int(posted_rpid or 0))
+        except (TypeError, ValueError):
+            eff_posted_rpid = 0
+        cleaned_vis = str(visibility_status or "").strip().lower()[:32]
+        eff_remote_state: int | None = None
+        if remote_state is not None and not isinstance(remote_state, bool):
+            try:
+                eff_remote_state = int(remote_state)
+            except (TypeError, ValueError):
+                eff_remote_state = None
+        try:
+            eff_checked_at = max(0.0, float(visibility_checked_at or 0.0))
+        except (TypeError, ValueError):
+            eff_checked_at = 0.0
+        cleaned_detail = str(visibility_detail or "").strip()[:240]
+
         async with self._lock:
             conn = self._require_conn()
             async with conn.execute(
@@ -3324,15 +3540,25 @@ class WatchStore:
                 INSERT INTO replied_comments (
                     rpid, feed_kind, oid, bvid, sender_mid, sender_name,
                     incoming_text, reply_text, decision, reason,
-                    companion_umo, bound_user_label, provider_used, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    companion_umo, bound_user_label, provider_used,
+                    reply_type, root_rpid, posted_rpid,
+                    visibility_status, remote_state, visibility_checked_at, visibility_detail,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(rpid) DO UPDATE SET
                     reply_text = CASE WHEN excluded.reply_text != '' THEN excluded.reply_text ELSE replied_comments.reply_text END,
                     decision = excluded.decision,
                     reason = excluded.reason,
                     companion_umo = CASE WHEN excluded.companion_umo != '' THEN excluded.companion_umo ELSE replied_comments.companion_umo END,
                     bound_user_label = CASE WHEN excluded.bound_user_label != '' THEN excluded.bound_user_label ELSE replied_comments.bound_user_label END,
-                    provider_used = CASE WHEN excluded.provider_used != '' THEN excluded.provider_used ELSE replied_comments.provider_used END
+                    provider_used = CASE WHEN excluded.provider_used != '' THEN excluded.provider_used ELSE replied_comments.provider_used END,
+                    reply_type = CASE WHEN excluded.reply_type > 0 THEN excluded.reply_type ELSE replied_comments.reply_type END,
+                    root_rpid = CASE WHEN excluded.root_rpid > 0 THEN excluded.root_rpid ELSE replied_comments.root_rpid END,
+                    posted_rpid = CASE WHEN excluded.posted_rpid > 0 THEN excluded.posted_rpid ELSE replied_comments.posted_rpid END,
+                    visibility_status = CASE WHEN excluded.visibility_status != '' THEN excluded.visibility_status ELSE replied_comments.visibility_status END,
+                    remote_state = CASE WHEN excluded.remote_state IS NOT NULL THEN excluded.remote_state ELSE replied_comments.remote_state END,
+                    visibility_checked_at = CASE WHEN excluded.visibility_checked_at > 0 THEN excluded.visibility_checked_at ELSE replied_comments.visibility_checked_at END,
+                    visibility_detail = CASE WHEN excluded.visibility_detail != '' THEN excluded.visibility_detail ELSE replied_comments.visibility_detail END
                 """,
                 (
                     rpid_int,
@@ -3348,6 +3574,13 @@ class WatchStore:
                     cleaned_umo,
                     cleaned_label,
                     cleaned_prov,
+                    eff_reply_type,
+                    eff_root_rpid,
+                    eff_posted_rpid,
+                    cleaned_vis,
+                    eff_remote_state,
+                    eff_checked_at,
+                    cleaned_detail,
                     ts,
                 ),
             ):
@@ -3384,6 +3617,39 @@ class WatchStore:
                 row = await cur.fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    @staticmethod
+    def _row_to_comment_interaction(r: Mapping[str, Any]) -> dict[str, Any]:
+        raw_state = r["remote_state"]
+        remote_state: int | None = None
+        if raw_state is not None and not isinstance(raw_state, bool):
+            try:
+                remote_state = int(raw_state)
+            except (TypeError, ValueError):
+                remote_state = None
+        return {
+            "rpid": int(r["rpid"]),
+            "feed_kind": str(r["feed_kind"]),
+            "oid": int(r["oid"]),
+            "bvid": str(r["bvid"]),
+            "sender_mid": str(r["sender_mid"]),
+            "sender_name": str(r["sender_name"]),
+            "incoming_text": str(r["incoming_text"]),
+            "reply_text": str(r["reply_text"]),
+            "decision": str(r["decision"]),
+            "reason": str(r["reason"]),
+            "companion_umo": str(r["companion_umo"] or ""),
+            "bound_user_label": str(r["bound_user_label"] or ""),
+            "provider_used": str(r["provider_used"] or ""),
+            "reply_type": int(r["reply_type"] if r["reply_type"] is not None else 1),
+            "root_rpid": int(r["root_rpid"] or 0),
+            "posted_rpid": int(r["posted_rpid"] or 0),
+            "visibility_status": str(r["visibility_status"] or ""),
+            "remote_state": remote_state,
+            "visibility_checked_at": float(r["visibility_checked_at"] or 0.0),
+            "visibility_detail": str(r["visibility_detail"] or ""),
+            "created_at": float(r["created_at"]),
+        }
+
     async def list_comment_interactions(self, limit: int = 30) -> list[dict[str, Any]]:
         """Return recent Bilibili comment @/reply interaction records (newest first)."""
         async with self._lock:
@@ -3392,7 +3658,10 @@ class WatchStore:
                 """
                 SELECT rpid, feed_kind, oid, bvid, sender_mid, sender_name,
                        incoming_text, reply_text, decision, reason,
-                       companion_umo, bound_user_label, provider_used, created_at
+                       companion_umo, bound_user_label, provider_used,
+                       reply_type, root_rpid, posted_rpid,
+                       visibility_status, remote_state, visibility_checked_at, visibility_detail,
+                       created_at
                 FROM replied_comments
                 ORDER BY created_at DESC, rpid DESC
                 LIMIT ?
@@ -3400,27 +3669,120 @@ class WatchStore:
                 (max(1, int(limit)),),
             ) as cur:
                 rows = await cur.fetchall()
-        return [
-            {
-                "rpid": int(r["rpid"]),
-                "feed_kind": str(r["feed_kind"]),
-                "oid": int(r["oid"]),
-                "bvid": str(r["bvid"]),
-                "sender_mid": str(r["sender_mid"]),
-                "sender_name": str(r["sender_name"]),
-                "incoming_text": str(r["incoming_text"]),
-                "reply_text": str(r["reply_text"]),
-                "decision": str(r["decision"]),
-                "reason": str(r["reason"]),
-                "companion_umo": str(r["companion_umo"] or ""),
-                "bound_user_label": str(r["bound_user_label"] or ""),
-                "provider_used": str(r["provider_used"] or ""),
-                "created_at": float(r["created_at"]),
-            }
-            for r in rows
-        ]
+        return [self._row_to_comment_interaction(r) for r in rows]
 
     list_replied_comments = list_comment_interactions
+
+    async def get_comment_interaction(
+        self,
+        rpid: int | str,
+        *,
+        platform: str = "",
+    ) -> dict[str, Any] | None:
+        """Fetch a single Bilibili comment interaction row by source `rpid`."""
+        plat = str(platform or "").strip().lower()
+        if plat and plat != "bilibili":
+            return None
+        try:
+            rpid_int = int(rpid)
+        except (TypeError, ValueError):
+            return None
+        if rpid_int <= 0:
+            return None
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT rpid, feed_kind, oid, bvid, sender_mid, sender_name,
+                       incoming_text, reply_text, decision, reason,
+                       companion_umo, bound_user_label, provider_used,
+                       reply_type, root_rpid, posted_rpid,
+                       visibility_status, remote_state, visibility_checked_at, visibility_detail,
+                       created_at
+                FROM replied_comments
+                WHERE rpid = ?
+                LIMIT 1
+                """,
+                (rpid_int,),
+            ) as cur:
+                row = await cur.fetchone()
+        return self._row_to_comment_interaction(row) if row is not None else None
+
+    async def update_comment_interaction_visibility(
+        self,
+        rpid: int | str,
+        *,
+        visibility_status: str,
+        remote_state: int | None = None,
+        visibility_checked_at: float | None = None,
+        visibility_detail: str = "",
+        posted_rpid: int | None = None,
+        root_rpid: int | None = None,
+        platform: str = "",
+    ) -> bool:
+        """Update post-reply visibility columns on `replied_comments` (isolated from `comment_verifications`)."""
+        plat = str(platform or "").strip().lower()
+        if plat and plat != "bilibili":
+            return False
+        try:
+            rpid_int = int(rpid)
+        except (TypeError, ValueError):
+            return False
+        if rpid_int <= 0:
+            return False
+
+        eff_vis = str(visibility_status or "").strip().lower()[:32]
+        eff_state: int | None = None
+        if remote_state is not None and not isinstance(remote_state, bool):
+            try:
+                eff_state = int(remote_state)
+            except (TypeError, ValueError):
+                eff_state = None
+        eff_checked = (
+            float(self._clock())
+            if visibility_checked_at is None
+            else max(0.0, float(visibility_checked_at))
+        )
+        eff_detail = str(visibility_detail or "").strip()[:240]
+        eff_posted = (
+            max(0, int(posted_rpid))
+            if (posted_rpid is not None and not isinstance(posted_rpid, bool))
+            else 0
+        )
+        eff_root = (
+            max(0, int(root_rpid))
+            if (root_rpid is not None and not isinstance(root_rpid, bool))
+            else 0
+        )
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                UPDATE replied_comments
+                SET visibility_status = ?,
+                    remote_state = ?,
+                    visibility_checked_at = ?,
+                    visibility_detail = ?,
+                    posted_rpid = CASE WHEN ? > 0 THEN ? ELSE posted_rpid END,
+                    root_rpid = CASE WHEN ? > 0 THEN ? ELSE root_rpid END
+                WHERE rpid = ?
+                """,
+                (
+                    eff_vis,
+                    eff_state,
+                    eff_checked,
+                    eff_detail,
+                    eff_posted,
+                    eff_posted,
+                    eff_root,
+                    eff_root,
+                    rpid_int,
+                ),
+            ) as cur:
+                updated = int(cur.rowcount or 0) > 0
+            await conn.commit()
+        return updated
 
     # ------------------------------------------------------------------
     # Douyin Comment @ / Reply Interaction Ledger (Issue #22, opaque string cid)
@@ -4817,6 +5179,787 @@ class WatchStore:
                 row = await cur.fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    # ------------------------------------------------------------------
+    # Issue #46: Bilibili Comment-@ Candidate Selection, Dedup & Pending Reconcile
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_digest_json(raw_json: Any) -> dict[str, Any]:
+        if not raw_json:
+            return {}
+        try:
+            parsed = json.loads(str(raw_json))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}
+        return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+    @staticmethod
+    def _extract_float_score(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) else None
+
+    @staticmethod
+    def _is_substantive_bili_digest(
+        digest_dict: Mapping[str, Any],
+        *,
+        mode_used: str = "",
+        include_metadata_only: bool = False,
+    ) -> bool:
+        if not digest_dict:
+            return False
+        eff_mode = str(mode_used or digest_dict.get("mode_used") or "").strip().lower()
+        confidence = str(digest_dict.get("confidence") or "").strip().lower()
+        if bool(digest_dict.get("is_pure_ad")) or eff_mode == "pure_ad_skipped":
+            return False
+        if digest_dict.get("cacheable") is False:
+            return False
+        if not include_metadata_only:
+            if eff_mode in ("", "metadata_only") or confidence == "metadata_only":
+                return False
+        summary = str(digest_dict.get("summary") or "").strip()
+        raw_visuals = digest_dict.get("visual_highlights")
+        has_visuals = isinstance(raw_visuals, list) and any(
+            str(item or "").strip() for item in raw_visuals
+        )
+        raw_spoken = digest_dict.get("spoken_points")
+        has_spoken = isinstance(raw_spoken, list) and any(
+            str(item or "").strip() for item in raw_spoken
+        )
+        return bool(summary or has_visuals or has_spoken)
+
+    @classmethod
+    def _build_bili_candidate_item(
+        cls,
+        row: Mapping[str, Any],
+        *,
+        digest_dict: Mapping[str, Any],
+        self_score: float | None,
+        include_state: bool = False,
+    ) -> dict[str, Any]:
+        media_key = str(row["media_key"] or "")
+        media_id = str(row["media_id"] or "")
+        base_bvid = normalize_bili_base_bvid(media_id or media_key)
+        out_digest = dict(digest_dict)
+        if self_score is not None and out_digest.get("self_score") is None:
+            out_digest["self_score"] = self_score
+        title = str(row["title"] or out_digest.get("title_or_desc") or "").strip()
+        author_name = str(
+            row["author_name"] or out_digest.get("author_name") or ""
+        ).strip()
+        share_url = str(row["share_url"] or out_digest.get("share_url") or "").strip()
+        if not share_url and base_bvid.startswith("BV"):
+            share_url = f"https://www.bilibili.com/video/{base_bvid}"
+        mode_used = str(row["mode_used"] or out_digest.get("mode_used") or "").strip()
+        updated_at = float(row["updated_at"] or 0.0)
+        watched_at = updated_at
+        share_count = int(row["share_count"] or 0)
+        shared_at = float(row["shared_at"]) if row["shared_at"] is not None else None
+        item: dict[str, Any] = {
+            "media_key": media_key,
+            "media_id": media_id,
+            "base_bvid": base_bvid,
+            "title": title,
+            "author_name": author_name,
+            "share_url": share_url,
+            "self_score": self_score,
+            "mode_used": mode_used,
+            "digest_dict": out_digest,
+            "watched_at": watched_at,
+            "updated_at": updated_at,
+            "share_count": share_count,
+            "shared_at": shared_at,
+        }
+        if include_state:
+            item["state"] = str(row["state"] or "")
+        return item
+
+    @staticmethod
+    async def _load_bili_comment_at_pending_locked(
+        conn: aiosqlite.Connection,
+        *,
+        now: float,
+        ttl_seconds: float = DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S,
+    ) -> tuple[dict[str, dict[str, Any]], bool]:
+        async with conn.execute(
+            "SELECT value FROM ui_preferences WHERE key = ?",
+            (BILI_COMMENT_AT_PENDING_PREF_KEY,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return {}, False
+        raw = str(row["value"] or "").strip()
+        if not raw:
+            return {}, False
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}, True
+        if not isinstance(parsed, Mapping):
+            return {}, True
+        active: dict[str, dict[str, Any]] = {}
+        changed = False
+        eff_ttl = float(ttl_seconds)
+        for raw_key, raw_entry in parsed.items():
+            if not isinstance(raw_entry, Mapping):
+                changed = True
+                continue
+            bvid_val = normalize_bili_base_bvid(
+                str(raw_entry.get("bvid") or raw_key or "")
+            )
+            norm_key = bvid_val.lower()
+            if not norm_key:
+                changed = True
+                continue
+            try:
+                created_at = float(raw_entry.get("created_at") or 0.0)
+            except (TypeError, ValueError):
+                created_at = 0.0
+            try:
+                updated_at = float(raw_entry.get("updated_at") or created_at or 0.0)
+            except (TypeError, ValueError):
+                updated_at = created_at
+            ref_ts = updated_at if updated_at > 0.0 else created_at
+            if eff_ttl > 0.0 and (ref_ts <= 0.0 or (now - ref_ts) > eff_ttl):
+                changed = True
+                continue
+            if norm_key != str(raw_key):
+                changed = True
+            active[norm_key] = {
+                "bvid": bvid_val,
+                "oid": int(raw_entry.get("oid") or 0),
+                "owner_mid": str(raw_entry.get("owner_mid") or "").strip()[:32],
+                "comment_prefix": str(raw_entry.get("comment_prefix") or "").strip()[:120],
+                "reason": str(
+                    raw_entry.get("reason") or "uncertain_post_outcome"
+                ).strip()[:120]
+                or "uncertain_post_outcome",
+                "status": str(raw_entry.get("status") or "pending_reconcile").strip()[:32]
+                or "pending_reconcile",
+                "created_at": created_at,
+                "updated_at": updated_at,
+            }
+        return active, changed
+
+    @staticmethod
+    async def _save_bili_comment_at_pending_locked(
+        conn: aiosqlite.Connection,
+        data: Mapping[str, Mapping[str, Any]],
+        *,
+        now: float,
+    ) -> None:
+        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        async with conn.execute(
+            """
+            INSERT INTO ui_preferences (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (BILI_COMMENT_AT_PENDING_PREF_KEY, encoded, now),
+        ):
+            pass
+
+    @staticmethod
+    async def _fetch_taste_scores_locked(
+        conn: aiosqlite.Connection,
+        media_keys: Sequence[str],
+    ) -> dict[str, float]:
+        unique_keys = [k for k in dict.fromkeys(media_keys) if k]
+        if not unique_keys:
+            return {}
+        out: dict[str, float] = {}
+        chunk_size = 100
+        for idx in range(0, len(unique_keys), chunk_size):
+            chunk = unique_keys[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            async with conn.execute(
+                f"""
+                SELECT media_key, self_score
+                FROM watch_taste
+                WHERE media_key IN ({placeholders})
+                  AND self_score IS NOT NULL
+                ORDER BY watched_at DESC
+                """,
+                tuple(chunk),
+            ) as cur:
+                rows = await cur.fetchall()
+            for r in rows:
+                mk = str(r["media_key"] or "")
+                if mk and mk not in out:
+                    score = WatchStore._extract_float_score(r["self_score"])
+                    if score is not None:
+                        out[mk] = score
+        return out
+
+    async def record_bili_comment_at_pending_reconcile(
+        self,
+        *,
+        bvid: str,
+        oid: int = 0,
+        owner_mid: str = "",
+        comment_prefix: str = "",
+        reason: str = "uncertain_post_outcome",
+        ttl_seconds: float = DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S,
+    ) -> dict[str, Any]:
+        """Atomically record an uncertain top-level Bilibili comment-@ attempt for dedup."""
+        base_bvid = normalize_bili_base_bvid(bvid)
+        norm_key = base_bvid.lower()
+        if not norm_key:
+            return {}
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            active, _ = await self._load_bili_comment_at_pending_locked(
+                conn, now=now, ttl_seconds=ttl_seconds
+            )
+            existing = active.get(norm_key)
+            created_at = (
+                float(existing["created_at"])
+                if existing is not None and float(existing.get("created_at") or 0.0) > 0.0
+                else now
+            )
+            entry: dict[str, Any] = {
+                "bvid": base_bvid,
+                "oid": int(oid or (existing.get("oid", 0) if existing else 0) or 0),
+                "owner_mid": str(
+                    owner_mid or (existing.get("owner_mid", "") if existing else "")
+                ).strip()[:32],
+                "comment_prefix": str(
+                    comment_prefix
+                    or (existing.get("comment_prefix", "") if existing else "")
+                ).strip()[:120],
+                "reason": str(reason or "uncertain_post_outcome").strip()[:120]
+                or "uncertain_post_outcome",
+                "status": "pending_reconcile",
+                "created_at": created_at,
+                "updated_at": now,
+            }
+            active[norm_key] = entry
+            await self._save_bili_comment_at_pending_locked(conn, active, now=now)
+            await conn.commit()
+        return dict(entry)
+
+    async def get_bili_comment_at_pending_reconcile_map(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S,
+    ) -> dict[str, dict[str, Any]]:
+        """Return active pending-reconcile Bilibili comment-@ entries keyed by lowercase base_bvid."""
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            active, changed = await self._load_bili_comment_at_pending_locked(
+                conn, now=now, ttl_seconds=ttl_seconds
+            )
+            if changed:
+                await self._save_bili_comment_at_pending_locked(conn, active, now=now)
+                await conn.commit()
+        return {k: dict(v) for k, v in active.items()}
+
+    async def clear_bili_comment_at_pending_reconcile(self, bvid: str) -> bool:
+        """Remove a base_bvid entry from pending-reconcile tracking; returns True if removed."""
+        base_bvid = normalize_bili_base_bvid(bvid)
+        norm_key = base_bvid.lower()
+        if not norm_key:
+            return False
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            active, changed = await self._load_bili_comment_at_pending_locked(
+                conn, now=now, ttl_seconds=DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S
+            )
+            removed = norm_key in active
+            if removed:
+                active.pop(norm_key, None)
+            if removed or changed:
+                await self._save_bili_comment_at_pending_locked(conn, active, now=now)
+                await conn.commit()
+        return removed
+
+    async def count_bili_comment_at_today(
+        self,
+        *,
+        tz_name: str = "Asia/Shanghai",
+        include_pending_reconcile: bool = True,
+    ) -> int:
+        """Count today's Bilibili comment-@ attempts since local midnight (deduped by base_bvid)."""
+        now = self._clock()
+        tz = _local_tzinfo(tz_name)
+        day_start = (
+            datetime.fromtimestamp(now, tz)
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .timestamp()
+        )
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT rpid, bvid
+                FROM comment_verifications
+                WHERE owner_mid != ''
+                  AND LOWER(COALESCE(status, '')) != 'failed'
+                  AND created_at >= ?
+                """,
+                (day_start,),
+            ) as cur:
+                cv_rows = await cur.fetchall()
+
+            seen_bvids: set[str] = set()
+            total = 0
+            for r in cv_rows:
+                norm_bvid = normalize_bili_base_bvid(str(r["bvid"] or "")).lower()
+                if norm_bvid:
+                    if norm_bvid not in seen_bvids:
+                        seen_bvids.add(norm_bvid)
+                        total += 1
+                else:
+                    total += 1
+
+            if include_pending_reconcile:
+                active, changed = await self._load_bili_comment_at_pending_locked(
+                    conn, now=now, ttl_seconds=DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S
+                )
+                if changed:
+                    await self._save_bili_comment_at_pending_locked(
+                        conn, active, now=now
+                    )
+                    await conn.commit()
+                for norm_key, entry in active.items():
+                    created_at = float(entry.get("created_at") or 0.0)
+                    if created_at >= day_start and norm_key not in seen_bvids:
+                        seen_bvids.add(norm_key)
+                        total += 1
+        return total
+
+    async def get_bili_comment_at_status(
+        self,
+        bvid_or_media_key: str,
+        *,
+        owner_mid: str = "",
+    ) -> dict[str, Any]:
+        """Three-layer dedup check for a single Bilibili video across all `:pN` pages."""
+        base_bvid = normalize_bili_base_bvid(bvid_or_media_key)
+        result: dict[str, Any] = {
+            "base_bvid": base_bvid,
+            "already_commented": False,
+            "pending_reconcile": False,
+            "already_shared": False,
+            "rpid": 0,
+            "verification_status": "",
+            "shared_at": None,
+            "share_count": 0,
+        }
+        if not base_bvid:
+            return result
+
+        clean_owner = str(owner_mid or "").strip()
+        now = self._clock()
+        norm_key = base_bvid.lower()
+        base_mkey = f"bilibili:{base_bvid}"
+
+        async with self._lock:
+            conn = self._require_conn()
+
+            # Layer 1: comment_verifications (non-failed, matching base_bvid or :pN)
+            if clean_owner:
+                cv_sql = """
+                    SELECT rpid, status
+                    FROM comment_verifications
+                    WHERE (LOWER(bvid) = LOWER(?) OR LOWER(bvid) LIKE LOWER(?) || ':p%')
+                      AND owner_mid = ?
+                      AND LOWER(COALESCE(status, '')) != 'failed'
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                """
+                cv_params: tuple[Any, ...] = (base_bvid, base_bvid, clean_owner)
+            else:
+                cv_sql = """
+                    SELECT rpid, status
+                    FROM comment_verifications
+                    WHERE (LOWER(bvid) = LOWER(?) OR LOWER(bvid) LIKE LOWER(?) || ':p%')
+                      AND owner_mid != ''
+                      AND LOWER(COALESCE(status, '')) != 'failed'
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                """
+                cv_params = (base_bvid, base_bvid)
+            async with conn.execute(cv_sql, cv_params) as cur:
+                cv_row = await cur.fetchone()
+            if cv_row is not None:
+                result["already_commented"] = True
+                result["rpid"] = int(cv_row["rpid"] or 0)
+                result["verification_status"] = str(cv_row["status"] or "")
+
+            # Layer 2: ui_preferences active pending_reconcile
+            active, changed = await self._load_bili_comment_at_pending_locked(
+                conn, now=now, ttl_seconds=DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S
+            )
+            if changed:
+                await self._save_bili_comment_at_pending_locked(conn, active, now=now)
+                await conn.commit()
+            pending_entry = active.get(norm_key)
+            if pending_entry is not None:
+                entry_owner = str(pending_entry.get("owner_mid") or "").strip()
+                if not clean_owner or not entry_owner or entry_owner == clean_owner:
+                    result["pending_reconcile"] = True
+                    if not result["verification_status"]:
+                        result["verification_status"] = str(
+                            pending_entry.get("status") or "pending_reconcile"
+                        )
+
+            # Layer 3: videos table across all :pN pages of base_bvid
+            async with conn.execute(
+                """
+                SELECT state, shared_at, share_count
+                FROM videos
+                WHERE platform = 'bilibili'
+                  AND (
+                      LOWER(media_key) = LOWER(?)
+                      OR LOWER(media_key) LIKE LOWER(?) || ':p%'
+                      OR LOWER(media_id) = LOWER(?)
+                      OR LOWER(media_id) LIKE LOWER(?) || ':p%'
+                  )
+                """,
+                (base_mkey, base_mkey, base_bvid, base_bvid),
+            ) as cur:
+                v_rows = await cur.fetchall()
+            if v_rows:
+                total_shares = sum(int(r["share_count"] or 0) for r in v_rows)
+                shared_times = [
+                    float(r["shared_at"])
+                    for r in v_rows
+                    if r["shared_at"] is not None
+                ]
+                max_shared_at = max(shared_times) if shared_times else None
+                any_shared_state = any(
+                    str(r["state"] or "") == "shared" for r in v_rows
+                )
+                result["share_count"] = total_shares
+                result["shared_at"] = max_shared_at
+                result["already_shared"] = bool(
+                    any_shared_state or total_shares > 0 or max_shared_at is not None
+                )
+        return result
+
+    async def list_bili_comment_at_candidates(
+        self,
+        *,
+        recent_days: int = 1,
+        min_score: float = 6.5,
+        limit: int = 10,
+        tz_name: str = "Asia/Shanghai",
+        exclude_shared: bool = True,
+        exclude_commented: bool = True,
+        include_metadata_only: bool = False,
+        owner_mid: str = "",
+    ) -> list[dict[str, Any]]:
+        """List recent watched Bilibili video candidates eligible for comment-@ sharing."""
+        days = max(1, min(30, int(recent_days or 1)))
+        max_items = max(1, min(100, int(limit or 10)))
+        score_floor = 0.0 if min_score is None else float(min_score)
+        clean_owner = str(owner_mid or "").strip()
+
+        now = self._clock()
+        tz = _local_tzinfo(tz_name)
+        local_midnight = datetime.fromtimestamp(now, tz).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        cutoff_ts = (local_midnight - timedelta(days=days - 1)).timestamp()
+        prefetch_limit = max(max_items * 12, 120)
+
+        where_clauses = [
+            "platform = 'bilibili'",
+            "media_type = 'video'",
+            "digest_json IS NOT NULL AND digest_json != ''",
+            "updated_at >= ?",
+        ]
+        if exclude_shared:
+            where_clauses.append(
+                "state = 'watched' AND share_count = 0 AND shared_at IS NULL"
+            )
+        else:
+            where_clauses.append("state IN ('watched', 'shared')")
+        if not include_metadata_only:
+            where_clauses.append(
+                "LOWER(COALESCE(mode_used, '')) NOT IN ('metadata_only', 'pure_ad_skipped')"
+            )
+        sql = f"""
+            SELECT media_key, media_id, state, media_type, title, desc,
+                   author_id, author_name, share_url, mode_used, digest_json,
+                   shared_at, share_count, created_at, updated_at
+            FROM videos
+            WHERE {' AND '.join(where_clauses)}
+            ORDER BY updated_at DESC
+            LIMIT ?
+        """
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(sql, (cutoff_ts, prefetch_limit)) as cur:
+                rows = await cur.fetchall()
+
+            if not rows:
+                return []
+
+            parsed_rows: list[tuple[Mapping[str, Any], dict[str, Any], float | None]] = []
+            missing_score_keys: list[str] = []
+            for r in rows:
+                digest_dict = self._parse_digest_json(r["digest_json"])
+                if not self._is_substantive_bili_digest(
+                    digest_dict,
+                    mode_used=str(r["mode_used"] or ""),
+                    include_metadata_only=include_metadata_only,
+                ):
+                    continue
+                score = self._extract_float_score(digest_dict.get("self_score"))
+                if score is None:
+                    missing_score_keys.append(str(r["media_key"] or ""))
+                parsed_rows.append((r, digest_dict, score))
+
+            if not parsed_rows:
+                return []
+
+            taste_scores = await self._fetch_taste_scores_locked(
+                conn, missing_score_keys
+            )
+
+            # Merge multi-page (:pN) rows per normalized base_bvid, keeping best score/newest.
+            best_by_bvid: dict[str, dict[str, Any]] = {}
+            for r, digest_dict, score in parsed_rows:
+                eff_score = (
+                    score
+                    if score is not None
+                    else taste_scores.get(str(r["media_key"] or ""))
+                )
+                if score_floor > 0.0:
+                    if eff_score is None or eff_score < score_floor:
+                        continue
+                item = self._build_bili_candidate_item(
+                    r, digest_dict=digest_dict, self_score=eff_score
+                )
+                norm_bvid = item["base_bvid"].lower()
+                if not norm_bvid:
+                    continue
+                prev = best_by_bvid.get(norm_bvid)
+                if prev is None:
+                    best_by_bvid[norm_bvid] = item
+                else:
+                    cur_rank = (
+                        item["self_score"] if item["self_score"] is not None else -1.0,
+                        item["watched_at"],
+                    )
+                    prev_rank = (
+                        prev["self_score"] if prev["self_score"] is not None else -1.0,
+                        prev["watched_at"],
+                    )
+                    if cur_rank > prev_rank:
+                        best_by_bvid[norm_bvid] = item
+
+            if not best_by_bvid:
+                return []
+
+            pending_map: dict[str, dict[str, Any]] = {}
+            if exclude_commented:
+                pending_map, changed = await self._load_bili_comment_at_pending_locked(
+                    conn, now=now, ttl_seconds=DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S
+                )
+                if changed:
+                    await self._save_bili_comment_at_pending_locked(
+                        conn, pending_map, now=now
+                    )
+                    await conn.commit()
+
+            filtered: list[dict[str, Any]] = []
+            for norm_bvid, item in best_by_bvid.items():
+                base_bvid = item["base_bvid"]
+                base_mkey = f"bilibili:{base_bvid}"
+
+                if exclude_shared:
+                    if item["share_count"] > 0 or item["shared_at"] is not None:
+                        continue
+                    async with conn.execute(
+                        """
+                        SELECT 1
+                        FROM videos
+                        WHERE platform = 'bilibili'
+                          AND (state = 'shared' OR share_count > 0 OR shared_at IS NOT NULL)
+                          AND (
+                              LOWER(media_key) = LOWER(?)
+                              OR LOWER(media_key) LIKE LOWER(?) || ':p%'
+                              OR LOWER(media_id) = LOWER(?)
+                              OR LOWER(media_id) LIKE LOWER(?) || ':p%'
+                          )
+                        LIMIT 1
+                        """,
+                        (base_mkey, base_mkey, base_bvid, base_bvid),
+                    ) as cur:
+                        if await cur.fetchone() is not None:
+                            continue
+
+                if exclude_commented:
+                    pending_entry = pending_map.get(norm_bvid)
+                    if pending_entry is not None:
+                        entry_owner = str(pending_entry.get("owner_mid") or "").strip()
+                        if not clean_owner or not entry_owner or entry_owner == clean_owner:
+                            continue
+                    if clean_owner:
+                        cv_sql = """
+                            SELECT 1
+                            FROM comment_verifications
+                            WHERE (LOWER(bvid) = LOWER(?) OR LOWER(bvid) LIKE LOWER(?) || ':p%')
+                              AND owner_mid = ?
+                              AND LOWER(COALESCE(status, '')) != 'failed'
+                            LIMIT 1
+                        """
+                        cv_params: tuple[Any, ...] = (base_bvid, base_bvid, clean_owner)
+                    else:
+                        cv_sql = """
+                            SELECT 1
+                            FROM comment_verifications
+                            WHERE (LOWER(bvid) = LOWER(?) OR LOWER(bvid) LIKE LOWER(?) || ':p%')
+                              AND owner_mid != ''
+                              AND LOWER(COALESCE(status, '')) != 'failed'
+                            LIMIT 1
+                        """
+                        cv_params = (base_bvid, base_bvid)
+                    async with conn.execute(cv_sql, cv_params) as cur:
+                        if await cur.fetchone() is not None:
+                            continue
+
+                filtered.append(item)
+
+        filtered.sort(
+            key=lambda it: (
+                it["self_score"] if it["self_score"] is not None else -1.0,
+                it["watched_at"],
+            ),
+            reverse=True,
+        )
+        return filtered[:max_items]
+
+    async def find_watched_bili_video(self, query: str) -> dict[str, Any] | None:
+        """Find a watched/shared Bilibili video by exact media_key, base BVID (across :pN), or title substring."""
+        q = str(query or "").strip()
+        if not q:
+            return None
+
+        async with self._lock:
+            conn = self._require_conn()
+            matched_rows: list[Mapping[str, Any]] = []
+            exact_key_hit = False
+
+            # 1. Exact media_key match (preserves explicit :pN selection)
+            if q.lower().startswith("bilibili:"):
+                async with conn.execute(
+                    """
+                    SELECT media_key, media_id, state, media_type, title, desc,
+                           author_id, author_name, share_url, mode_used, digest_json,
+                           shared_at, share_count, created_at, updated_at
+                    FROM videos
+                    WHERE platform = 'bilibili'
+                      AND state IN ('watched', 'shared')
+                      AND LOWER(media_key) = LOWER(?)
+                    LIMIT 1
+                    """,
+                    (q,),
+                ) as cur:
+                    row = await cur.fetchone()
+                if row is not None:
+                    matched_rows = [row]
+                    exact_key_hit = True
+
+            # 2. Canonical base BVID match (covers URLs, bare BV, and all :pN pages)
+            bv_match = _BVID_FLEX_RE.search(q)
+            if not matched_rows and bv_match is not None:
+                base_bvid = "BV" + bv_match.group(1)[2:]
+                base_mkey = f"bilibili:{base_bvid}"
+                async with conn.execute(
+                    """
+                    SELECT media_key, media_id, state, media_type, title, desc,
+                           author_id, author_name, share_url, mode_used, digest_json,
+                           shared_at, share_count, created_at, updated_at
+                    FROM videos
+                    WHERE platform = 'bilibili'
+                      AND state IN ('watched', 'shared')
+                      AND (
+                          LOWER(media_key) = LOWER(?)
+                          OR LOWER(media_key) LIKE LOWER(?) || ':p%'
+                          OR LOWER(media_id) = LOWER(?)
+                          OR LOWER(media_id) LIKE LOWER(?) || ':p%'
+                      )
+                    ORDER BY updated_at DESC
+                    LIMIT 25
+                    """,
+                    (base_mkey, base_mkey, base_bvid, base_bvid),
+                ) as cur:
+                    matched_rows = list(await cur.fetchall())
+
+            # 3. Title / desc substring match (most recent title match first)
+            is_title_search = False
+            if not matched_rows:
+                is_title_search = True
+                like_pat = f"%{_escape_like_pattern(q)}%"
+                async with conn.execute(
+                    """
+                    SELECT media_key, media_id, state, media_type, title, desc,
+                           author_id, author_name, share_url, mode_used, digest_json,
+                           shared_at, share_count, created_at, updated_at
+                    FROM videos
+                    WHERE platform = 'bilibili'
+                      AND state IN ('watched', 'shared')
+                      AND (
+                          LOWER(title) LIKE LOWER(?) ESCAPE '\\'
+                          OR LOWER(desc) LIKE LOWER(?) ESCAPE '\\'
+                      )
+                    ORDER BY updated_at DESC
+                    LIMIT 20
+                    """,
+                    (like_pat, like_pat),
+                ) as cur:
+                    matched_rows = list(await cur.fetchall())
+
+            if not matched_rows:
+                return None
+
+            parsed: list[tuple[Mapping[str, Any], dict[str, Any], float | None]] = []
+            missing_keys: list[str] = []
+            for r in matched_rows:
+                d = self._parse_digest_json(r["digest_json"])
+                sc = self._extract_float_score(d.get("self_score"))
+                if sc is None:
+                    missing_keys.append(str(r["media_key"] or ""))
+                parsed.append((r, d, sc))
+            taste_scores = await self._fetch_taste_scores_locked(conn, missing_keys)
+
+        candidates: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        q_low = q.lower()
+        for r, d, sc in parsed:
+            eff_score = sc if sc is not None else taste_scores.get(str(r["media_key"] or ""))
+            item = self._build_bili_candidate_item(
+                r, digest_dict=d, self_score=eff_score, include_state=True
+            )
+            substantive = 1 if self._is_substantive_bili_digest(
+                d, mode_used=item["mode_used"], include_metadata_only=False
+            ) else 0
+            score_rank = eff_score if eff_score is not None else -1.0
+            if exact_key_hit:
+                rank: tuple[Any, ...] = (1,)
+            elif is_title_search:
+                title_hit = 1 if q_low in item["title"].lower() else 0
+                rank = (title_hit, item["watched_at"], substantive, score_rank)
+            else:
+                rank = (substantive, score_rank, item["watched_at"])
+            candidates.append((rank, item))
+
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        return candidates[0][1]
+
     async def reset_video_for_retry(self, media_key_or_id: str, *, platform: str | None = None) -> bool:
         """Clear retry backoff on a failed video row so manual WebUI retry runs immediately."""
         mkey, _plat, _mid = _split_media_key(media_key_or_id, platform)
@@ -4836,3 +5979,1430 @@ class WatchStore:
                 updated = int(cur.rowcount or 0) > 0
             await conn.commit()
         return updated
+
+    # ------------------------------------------------------------------
+    # Token Usage Metering, Rollup & Analytics (v1.5.1)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _empty_usage_acc() -> dict[str, int]:
+        return {
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+            "cache_input_tokens": 0,
+            "cache_reported_calls": 0,
+            "total_calls": 0,
+            "ok_calls": 0,
+            "error_calls": 0,
+            "reported_calls": 0,
+            "unconfirmed_calls": 0,
+            "non_token_calls": 0,
+            "latency_ms_sum": 0,
+        }
+
+    @staticmethod
+    def _accumulate_usage_row(acc: dict[str, int], row: Mapping[str, Any]) -> None:
+        for k in (
+            "input_tokens",
+            "cached_input_tokens",
+            "cache_write_tokens",
+            "output_tokens",
+            "reasoning_tokens",
+            "total_tokens",
+            "cache_input_tokens",
+            "cache_reported_calls",
+            "total_calls",
+            "ok_calls",
+            "error_calls",
+            "reported_calls",
+            "unconfirmed_calls",
+            "non_token_calls",
+            "latency_ms_sum",
+        ):
+            acc[k] += int(row.get(k, 0) or 0)
+
+    @staticmethod
+    def _compute_cache_hit_rate(cached_input_tokens: int, cache_input_tokens: int) -> float | None:
+        """Compute cache hit rate (0.0..100.0) strictly against cache-reported input denominator."""
+        if cache_input_tokens <= 0:
+            return None
+        rate = (cached_input_tokens * 100.0) / float(cache_input_tokens)
+        return round(max(0.0, min(100.0, rate)), 1)
+
+    @staticmethod
+    def _parse_iso_date(raw: str) -> Any | None:
+        text = str(raw or "").strip()
+        if len(text) != 10:
+            return None
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").date()
+        except ValueError:
+            return None
+
+    @classmethod
+    def _parse_hour_filter(cls, raw: str, *, fallback_day: str) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        m_full = re.match(r"^(\d{4}-\d{2}-\d{2})[ T](\d{1,2})(?::\d{2})?$", text)
+        if m_full:
+            day_part = m_full.group(1)
+            hh = int(m_full.group(2))
+            if cls._parse_iso_date(day_part) is not None and 0 <= hh <= 23:
+                return f"{day_part} {hh:02d}"
+            return ""
+        m_short = re.match(r"^(\d{1,2})(?::\d{2})?$", text)
+        if m_short:
+            hh = int(m_short.group(1))
+            if 0 <= hh <= 23 and cls._parse_iso_date(fallback_day) is not None:
+                return f"{fallback_day} {hh:02d}"
+        return ""
+
+    async def record_token_usage(
+        self,
+        *,
+        scene: str,
+        call_kind: str = "llm",
+        provider_name: str = "",
+        model_name: str = "",
+        model_key: str = "",
+        status: str = "ok",
+        error_type: str = "",
+        usage_source: str = "unconfirmed",
+        input_tokens: int = 0,
+        cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        total_tokens: int = 0,
+        cache_reported: bool | int = False,
+        latency_ms: int = 0,
+        platform: str = "",
+        media_key: str = "",
+        meta: Mapping[str, Any] | None = None,
+        created_at: float | None = None,
+        tz_name: str = "Asia/Shanghai",
+    ) -> int:
+        """Persist one model/decision/STT/embedding invocation into `token_usage_events`."""
+        ts = float(created_at) if created_at is not None else float(self._clock())
+        dt = datetime.fromtimestamp(ts, tz=_local_tzinfo(tz_name))
+        day_local = dt.strftime("%Y-%m-%d")
+        hour_local = dt.strftime("%Y-%m-%d %H")
+
+        clean_scene = str(scene or "").strip()[:64] or "unknown"
+        eff_kind = get_scene_call_kind(clean_scene, default=call_kind)
+        eff_status = "error" if str(status or "").strip().lower() == "error" else "ok"
+        eff_source = str(usage_source or "unconfirmed").strip().lower()
+        if eff_source not in ("reported", "unconfirmed", "non_token"):
+            eff_source = "non_token" if eff_kind in ("decision", "stt", "embedding") else "unconfirmed"
+        if eff_kind in ("decision", "stt", "embedding"):
+            eff_source = "non_token"
+
+        norm_key, norm_prov, norm_model = split_model_identity(provider_name, model_name)
+        eff_model_key = str(model_key or "").strip()[:160] or norm_key[:160]
+        eff_prov = str(provider_name or norm_prov).strip()[:96]
+        eff_model = str(model_name or norm_model).strip()[:120]
+
+        if eff_source == "reported":
+            inp = max(0, int(input_tokens or 0))
+            cached = max(0, int(cached_input_tokens or 0))
+            c_write = max(0, int(cache_write_tokens or 0))
+            out = max(0, int(output_tokens or 0))
+            reasoning = max(0, int(reasoning_tokens or 0))
+            tot = max(0, int(total_tokens or 0))
+            if tot == 0 and (inp + out) > 0:
+                tot = inp + out
+            if out > 0 and reasoning > out:
+                reasoning = out
+            eff_cache_rep = 1 if bool(cache_reported) else 0
+            if eff_cache_rep and (cached > inp or (cached + c_write) > inp):
+                cached = 0
+                c_write = 0
+                eff_cache_rep = 0
+        else:
+            inp = cached = c_write = out = reasoning = tot = 0
+            eff_cache_rep = 0
+
+        safe_meta = sanitize_usage_meta(meta)
+        meta_json = json.dumps(safe_meta, ensure_ascii=False, separators=(",", ":"))
+        lat = max(0, int(latency_ms or 0))
+        eff_error = str(error_type or "").strip()[:80]
+        eff_platform = str(platform or "").strip().lower()[:24]
+        eff_media_key = str(media_key or "").strip()[:160]
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                INSERT INTO token_usage_events (
+                    created_at, day_local, hour_local, scene, call_kind,
+                    provider_name, model_name, model_key, status, error_type,
+                    usage_source, input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens, cache_reported,
+                    latency_ms, platform, media_key, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    day_local,
+                    hour_local,
+                    clean_scene,
+                    eff_kind,
+                    eff_prov,
+                    eff_model,
+                    eff_model_key,
+                    eff_status,
+                    eff_error,
+                    eff_source,
+                    inp,
+                    cached,
+                    c_write,
+                    out,
+                    reasoning,
+                    tot,
+                    eff_cache_rep,
+                    lat,
+                    eff_platform,
+                    eff_media_key,
+                    meta_json,
+                ),
+            ) as cur:
+                row_id = int(cur.lastrowid or 0)
+            self._token_usage_writes_since_prune += 1
+            if self._token_usage_writes_since_prune >= 200:
+                self._token_usage_writes_since_prune = 0
+                await self._prune_and_rollup_token_usage_locked(
+                    conn,
+                    retain_days=30,
+                    max_events=10_000,
+                    keep_events=5_000,
+                    tz_name=tz_name,
+                    commit=False,
+                )
+            await conn.commit()
+        return row_id
+
+    async def _prune_and_rollup_token_usage_locked(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        retain_days: int = 30,
+        max_events: int = 10_000,
+        keep_events: int = 5_000,
+        tz_name: str = "Asia/Shanghai",
+        commit: bool = True,
+    ) -> dict[str, int]:
+        now = float(self._clock())
+        eff_retain = max(1, int(retain_days))
+        eff_max = max(1, int(max_events))
+        eff_keep = max(1, min(eff_max, int(keep_events)))
+        cutoff_day = (
+            datetime.fromtimestamp(now, tz=_local_tzinfo(tz_name)).date()
+            - timedelta(days=eff_retain)
+        ).isoformat()
+
+        evict_ids: list[int] = []
+        async with conn.execute(
+            "SELECT id FROM token_usage_events WHERE day_local < ? ORDER BY created_at ASC, id ASC",
+            (cutoff_day,),
+        ) as cur:
+            for r in await cur.fetchall():
+                evict_ids.append(int(r["id"]))
+
+        async with conn.execute(
+            "SELECT COUNT(*) AS cnt FROM token_usage_events WHERE day_local >= ?",
+            (cutoff_day,),
+        ) as cur:
+            row_cnt = await cur.fetchone()
+            recent_cnt = int(row_cnt["cnt"] or 0) if row_cnt is not None else 0
+
+        if recent_cnt > eff_max:
+            excess = recent_cnt - eff_keep
+            async with conn.execute(
+                """
+                SELECT id FROM token_usage_events
+                WHERE day_local >= ?
+                ORDER BY created_at ASC, id ASC
+                LIMIT ?
+                """,
+                (cutoff_day, excess),
+            ) as cur:
+                for r in await cur.fetchall():
+                    evict_ids.append(int(r["id"]))
+
+        if not evict_ids:
+            return {"rolled_up_groups": 0, "deleted_events": 0}
+
+        rolled_up_groups = 0
+        deleted_events = 0
+        chunk_size = 400
+        for idx in range(0, len(evict_ids), chunk_size):
+            chunk = evict_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            async with conn.execute(
+                f"""
+                SELECT
+                    day_local, scene, call_kind, model_key, provider_name, model_name,
+                    SUM(CASE WHEN usage_source = 'reported' THEN input_tokens ELSE 0 END) AS input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN cached_input_tokens ELSE 0 END) AS cached_input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN cache_write_tokens ELSE 0 END) AS cache_write_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN output_tokens ELSE 0 END) AS output_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN reasoning_tokens ELSE 0 END) AS reasoning_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN total_tokens ELSE 0 END) AS total_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN input_tokens ELSE 0 END) AS cache_input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN 1 ELSE 0 END) AS cache_reported_calls,
+                    COUNT(*) AS total_calls,
+                    SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_calls,
+                    SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_calls,
+                    SUM(CASE WHEN usage_source = 'reported' THEN 1 ELSE 0 END) AS reported_calls,
+                    SUM(CASE WHEN usage_source = 'unconfirmed' THEN 1 ELSE 0 END) AS unconfirmed_calls,
+                    SUM(CASE WHEN usage_source = 'non_token' THEN 1 ELSE 0 END) AS non_token_calls,
+                    SUM(latency_ms) AS latency_ms_sum
+                FROM token_usage_events
+                WHERE id IN ({placeholders})
+                GROUP BY day_local, scene, call_kind, model_key, provider_name, model_name
+                """,
+                chunk,
+            ) as cur:
+                groups = await cur.fetchall()
+
+            for g in groups:
+                async with conn.execute(
+                    """
+                    INSERT INTO token_usage_daily_rollups (
+                        day_local, scene, call_kind, model_key, provider_name, model_name,
+                        input_tokens, cached_input_tokens, cache_write_tokens,
+                        output_tokens, reasoning_tokens, total_tokens,
+                        cache_input_tokens, cache_reported_calls,
+                        total_calls, ok_calls, error_calls,
+                        reported_calls, unconfirmed_calls, non_token_calls,
+                        latency_ms_sum, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (day_local, scene, call_kind, model_key, provider_name, model_name)
+                    DO UPDATE SET
+                        input_tokens = input_tokens + excluded.input_tokens,
+                        cached_input_tokens = cached_input_tokens + excluded.cached_input_tokens,
+                        cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+                        output_tokens = output_tokens + excluded.output_tokens,
+                        reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+                        total_tokens = total_tokens + excluded.total_tokens,
+                        cache_input_tokens = cache_input_tokens + excluded.cache_input_tokens,
+                        cache_reported_calls = cache_reported_calls + excluded.cache_reported_calls,
+                        total_calls = total_calls + excluded.total_calls,
+                        ok_calls = ok_calls + excluded.ok_calls,
+                        error_calls = error_calls + excluded.error_calls,
+                        reported_calls = reported_calls + excluded.reported_calls,
+                        unconfirmed_calls = unconfirmed_calls + excluded.unconfirmed_calls,
+                        non_token_calls = non_token_calls + excluded.non_token_calls,
+                        latency_ms_sum = latency_ms_sum + excluded.latency_ms_sum,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        str(g["day_local"]),
+                        str(g["scene"]),
+                        str(g["call_kind"]),
+                        str(g["model_key"]),
+                        str(g["provider_name"]),
+                        str(g["model_name"]),
+                        int(g["input_tokens"] or 0),
+                        int(g["cached_input_tokens"] or 0),
+                        int(g["cache_write_tokens"] or 0),
+                        int(g["output_tokens"] or 0),
+                        int(g["reasoning_tokens"] or 0),
+                        int(g["total_tokens"] or 0),
+                        int(g["cache_input_tokens"] or 0),
+                        int(g["cache_reported_calls"] or 0),
+                        int(g["total_calls"] or 0),
+                        int(g["ok_calls"] or 0),
+                        int(g["error_calls"] or 0),
+                        int(g["reported_calls"] or 0),
+                        int(g["unconfirmed_calls"] or 0),
+                        int(g["non_token_calls"] or 0),
+                        int(g["latency_ms_sum"] or 0),
+                        now,
+                    ),
+                ):
+                    pass
+                rolled_up_groups += 1
+
+            async with conn.execute(
+                f"DELETE FROM token_usage_events WHERE id IN ({placeholders})",
+                chunk,
+            ) as del_cur:
+                deleted_events += int(del_cur.rowcount or 0)
+
+        if commit:
+            await conn.commit()
+        return {"rolled_up_groups": rolled_up_groups, "deleted_events": deleted_events}
+
+    async def prune_and_rollup_token_usage(
+        self,
+        *,
+        retain_days: int = 30,
+        max_events: int = 10_000,
+        keep_events: int = 5_000,
+        tz_name: str = "Asia/Shanghai",
+    ) -> dict[str, int]:
+        """Atomically fold old/excess detail events into `token_usage_daily_rollups` before pruning."""
+        async with self._lock:
+            conn = self._require_conn()
+            return await self._prune_and_rollup_token_usage_locked(
+                conn,
+                retain_days=retain_days,
+                max_events=max_events,
+                keep_events=keep_events,
+                tz_name=tz_name,
+                commit=True,
+            )
+
+    async def _fetch_combined_day_groups_locked(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        start_day: str = "",
+        end_day: str = "",
+        scene: str = "",
+        model: str = "",
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if start_day:
+            clauses.append("day_local >= ?")
+            params.append(start_day)
+        if end_day:
+            clauses.append("day_local <= ?")
+            params.append(end_day)
+        if scene:
+            clauses.append("scene = ?")
+            params.append(scene)
+        if model:
+            clauses.append("model_key = ?")
+            params.append(model)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT
+                day_local, scene, call_kind, model_key, provider_name, model_name,
+                SUM(input_tokens) AS input_tokens,
+                SUM(cached_input_tokens) AS cached_input_tokens,
+                SUM(cache_write_tokens) AS cache_write_tokens,
+                SUM(output_tokens) AS output_tokens,
+                SUM(reasoning_tokens) AS reasoning_tokens,
+                SUM(total_tokens) AS total_tokens,
+                SUM(cache_input_tokens) AS cache_input_tokens,
+                SUM(cache_reported_calls) AS cache_reported_calls,
+                SUM(total_calls) AS total_calls,
+                SUM(ok_calls) AS ok_calls,
+                SUM(error_calls) AS error_calls,
+                SUM(reported_calls) AS reported_calls,
+                SUM(unconfirmed_calls) AS unconfirmed_calls,
+                SUM(non_token_calls) AS non_token_calls,
+                SUM(latency_ms_sum) AS latency_ms_sum
+            FROM (
+                SELECT
+                    day_local, scene, call_kind, model_key, provider_name, model_name,
+                    CASE WHEN usage_source = 'reported' THEN input_tokens ELSE 0 END AS input_tokens,
+                    CASE WHEN usage_source = 'reported' THEN cached_input_tokens ELSE 0 END AS cached_input_tokens,
+                    CASE WHEN usage_source = 'reported' THEN cache_write_tokens ELSE 0 END AS cache_write_tokens,
+                    CASE WHEN usage_source = 'reported' THEN output_tokens ELSE 0 END AS output_tokens,
+                    CASE WHEN usage_source = 'reported' THEN reasoning_tokens ELSE 0 END AS reasoning_tokens,
+                    CASE WHEN usage_source = 'reported' THEN total_tokens ELSE 0 END AS total_tokens,
+                    CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN input_tokens ELSE 0 END AS cache_input_tokens,
+                    CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN 1 ELSE 0 END AS cache_reported_calls,
+                    1 AS total_calls,
+                    CASE WHEN status = 'ok' THEN 1 ELSE 0 END AS ok_calls,
+                    CASE WHEN status = 'error' THEN 1 ELSE 0 END AS error_calls,
+                    CASE WHEN usage_source = 'reported' THEN 1 ELSE 0 END AS reported_calls,
+                    CASE WHEN usage_source = 'unconfirmed' THEN 1 ELSE 0 END AS unconfirmed_calls,
+                    CASE WHEN usage_source = 'non_token' THEN 1 ELSE 0 END AS non_token_calls,
+                    latency_ms AS latency_ms_sum
+                FROM token_usage_events
+                {where_sql}
+                UNION ALL
+                SELECT
+                    day_local, scene, call_kind, model_key, provider_name, model_name,
+                    input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens,
+                    cache_input_tokens, cache_reported_calls,
+                    total_calls, ok_calls, error_calls,
+                    reported_calls, unconfirmed_calls, non_token_calls,
+                    latency_ms_sum
+                FROM token_usage_daily_rollups
+                {where_sql}
+            )
+            GROUP BY day_local, scene, call_kind, model_key, provider_name, model_name
+        """
+        async with conn.execute(sql, params + params) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def query_token_usage(
+        self,
+        *,
+        period: str = "7d",
+        date: str = "",
+        hour: str = "",
+        scene: str = "",
+        model: str = "",
+        status: str = "all",
+        q: str = "",
+        limit: int = 80,
+        budget: Mapping[str, Any] | None = None,
+        tz_name: str = "Asia/Shanghai",
+    ) -> dict[str, Any]:
+        """Query combined hot-event + daily-rollup token analytics for the Dashboard Web API."""
+        tz = _local_tzinfo(tz_name)
+        now_ts = float(self._clock())
+        now_dt = datetime.fromtimestamp(now_ts, tz=tz)
+        today_date = now_dt.date()
+        today_str = today_date.isoformat()
+
+        eff_period = str(period or "7d").strip().lower()
+        if eff_period not in ("today", "7d", "30d", "all", "date"):
+            eff_period = "7d"
+
+        parsed_date = self._parse_iso_date(date)
+        selected_date = parsed_date.isoformat() if parsed_date is not None else ""
+
+        if eff_period == "date":
+            target_d = parsed_date or today_date
+            selected_date = target_d.isoformat()
+            window_start = window_end = selected_date
+            prev_start = prev_end = (target_d - timedelta(days=1)).isoformat()
+            comp_label = "较前一日"
+        elif eff_period == "today":
+            selected_date = today_str
+            window_start = window_end = today_str
+            prev_start = prev_end = (today_date - timedelta(days=1)).isoformat()
+            comp_label = "较昨日"
+        elif eff_period == "7d":
+            window_start = (today_date - timedelta(days=6)).isoformat()
+            window_end = today_str
+            prev_start = (today_date - timedelta(days=13)).isoformat()
+            prev_end = (today_date - timedelta(days=7)).isoformat()
+            comp_label = "较前 7 日"
+        elif eff_period == "30d":
+            window_start = (today_date - timedelta(days=29)).isoformat()
+            window_end = today_str
+            prev_start = (today_date - timedelta(days=59)).isoformat()
+            prev_end = (today_date - timedelta(days=30)).isoformat()
+            comp_label = "较前 30 日"
+        else:  # all
+            window_start = ""
+            window_end = ""
+            prev_start = ""
+            prev_end = ""
+            comp_label = ""
+
+        selected_hour = self._parse_hour_filter(hour, fallback_day=selected_date or today_str)
+        if selected_hour and not selected_date and eff_period in ("today", "date"):
+            selected_date = selected_hour[:10]
+
+        clean_scene = str(scene or "").strip()
+        clean_model = str(model or "").strip()
+        clean_status = str(status or "all").strip().lower()
+        if clean_status not in ("all", "ok", "error", "unconfirmed", "low_cache"):
+            clean_status = "all"
+        clean_q = str(q or "").strip()
+        eff_limit = max(10, min(200, int(limit or 80)))
+
+        async with self._lock:
+            conn = self._require_conn()
+
+            # 1. Combined day-level groups for full window (unfiltered by scene/model so filters stay complete)
+            all_window_rows = await self._fetch_combined_day_groups_locked(
+                conn,
+                start_day=window_start,
+                end_day=window_end,
+            )
+
+            # 2. Today's unfiltered confirmed token total for budget progress bar
+            today_rows = await self._fetch_combined_day_groups_locked(
+                conn,
+                start_day=today_str,
+                end_day=today_str,
+            )
+            today_tokens = sum(int(r.get("total_tokens", 0) or 0) for r in today_rows)
+
+            # 3. Previous period comparison (same scene/model filters)
+            prev_total_tokens = 0
+            prev_total_calls = 0
+            if prev_start and prev_end:
+                prev_rows = await self._fetch_combined_day_groups_locked(
+                    conn,
+                    start_day=prev_start,
+                    end_day=prev_end,
+                    scene=clean_scene,
+                    model=clean_model,
+                )
+                prev_total_tokens = sum(int(r.get("total_tokens", 0) or 0) for r in prev_rows)
+                prev_total_calls = sum(int(r.get("total_calls", 0) or 0) for r in prev_rows)
+
+            # 4. If drilled into a specific hour, aggregate summary/by_scene/by_model from events of that hour
+            hour_scope_rows: list[dict[str, Any]] | None = None
+            if selected_hour:
+                h_clauses = ["hour_local = ?"]
+                h_params: list[Any] = [selected_hour]
+                if clean_scene:
+                    h_clauses.append("scene = ?")
+                    h_params.append(clean_scene)
+                if clean_model:
+                    h_clauses.append("model_key = ?")
+                    h_params.append(clean_model)
+                async with conn.execute(
+                    f"""
+                    SELECT
+                        day_local, scene, call_kind, model_key, provider_name, model_name,
+                        SUM(CASE WHEN usage_source = 'reported' THEN input_tokens ELSE 0 END) AS input_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' THEN cached_input_tokens ELSE 0 END) AS cached_input_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' THEN cache_write_tokens ELSE 0 END) AS cache_write_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' THEN output_tokens ELSE 0 END) AS output_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' THEN reasoning_tokens ELSE 0 END) AS reasoning_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' THEN total_tokens ELSE 0 END) AS total_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN input_tokens ELSE 0 END) AS cache_input_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN 1 ELSE 0 END) AS cache_reported_calls,
+                        COUNT(*) AS total_calls,
+                        SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_calls,
+                        SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_calls,
+                        SUM(CASE WHEN usage_source = 'reported' THEN 1 ELSE 0 END) AS reported_calls,
+                        SUM(CASE WHEN usage_source = 'unconfirmed' THEN 1 ELSE 0 END) AS unconfirmed_calls,
+                        SUM(CASE WHEN usage_source = 'non_token' THEN 1 ELSE 0 END) AS non_token_calls,
+                        SUM(latency_ms) AS latency_ms_sum
+                    FROM token_usage_events
+                    WHERE {' AND '.join(h_clauses)}
+                    GROUP BY day_local, scene, call_kind, model_key, provider_name, model_name
+                    """,
+                    h_params,
+                ) as cur:
+                    hour_scope_rows = [dict(r) for r in await cur.fetchall()]
+
+            # 5. Hourly distribution buckets (always 24 ordered buckets)
+            hourly_target_day = selected_hour[:10] if selected_hour else selected_date
+            hr_clauses: list[str] = []
+            hr_params: list[Any] = []
+            if clean_scene:
+                hr_clauses.append("scene = ?")
+                hr_params.append(clean_scene)
+            if clean_model:
+                hr_clauses.append("model_key = ?")
+                hr_params.append(clean_model)
+
+            if hourly_target_day:
+                hr_keys = [f"{hourly_target_day} {h:02d}" for h in range(24)]
+                hr_meta = [(k, f"{h:02d}:00", hourly_target_day) for h, k in enumerate(hr_keys)]
+                hr_clauses.append("day_local = ?")
+                hr_params.append(hourly_target_day)
+            else:
+                # Rolling 24h ending at current local hour; if empty but window has events on an earlier day, show latest active day
+                cur_hour_dt = now_dt.replace(minute=0, second=0, microsecond=0)
+                rolling_dts = [cur_hour_dt - timedelta(hours=23 - i) for i in range(24)]
+                rolling_keys = [d.strftime("%Y-%m-%d %H") for d in rolling_dts]
+                start_h_key, end_h_key = rolling_keys[0], rolling_keys[-1]
+                r_clauses = list(hr_clauses) + ["hour_local >= ?", "hour_local <= ?"]
+                r_params = list(hr_params) + [start_h_key, end_h_key]
+                async with conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM token_usage_events WHERE {' AND '.join(r_clauses)}",
+                    r_params,
+                ) as cur:
+                    r_row = await cur.fetchone()
+                    rolling_cnt = int(r_row["cnt"] or 0) if r_row is not None else 0
+
+                if rolling_cnt > 0:
+                    spans_two_days = rolling_dts[0].date() != rolling_dts[-1].date()
+                    hr_keys = rolling_keys
+                    hr_meta = [
+                        (
+                            d.strftime("%Y-%m-%d %H"),
+                            d.strftime("%m-%d %H:00") if spans_two_days else d.strftime("%H:00"),
+                            d.strftime("%Y-%m-%d"),
+                        )
+                        for d in rolling_dts
+                    ]
+                    hr_clauses = r_clauses
+                    hr_params = r_params
+                else:
+                    # Find latest day with events inside the active window
+                    latest_clauses = list(hr_clauses)
+                    latest_params = list(hr_params)
+                    if window_start:
+                        latest_clauses.append("day_local >= ?")
+                        latest_params.append(window_start)
+                    if window_end:
+                        latest_clauses.append("day_local <= ?")
+                        latest_params.append(window_end)
+                    lw = f"WHERE {' AND '.join(latest_clauses)}" if latest_clauses else ""
+                    async with conn.execute(
+                        f"SELECT MAX(day_local) AS max_day FROM token_usage_events {lw}",
+                        latest_params,
+                    ) as cur:
+                        ld_row = await cur.fetchone()
+                        fallback_day = str((ld_row["max_day"] if ld_row is not None else "") or today_str)
+                    hr_keys = [f"{fallback_day} {h:02d}" for h in range(24)]
+                    hr_meta = [(k, f"{h:02d}:00", fallback_day) for h, k in enumerate(hr_keys)]
+                    hr_clauses.append("day_local = ?")
+                    hr_params.append(fallback_day)
+
+            hr_where = f"WHERE {' AND '.join(hr_clauses)}" if hr_clauses else ""
+            async with conn.execute(
+                f"""
+                SELECT
+                    hour_local,
+                    SUM(CASE WHEN usage_source = 'reported' THEN total_tokens ELSE 0 END) AS total_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN input_tokens ELSE 0 END) AS input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN cached_input_tokens ELSE 0 END) AS cached_input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN output_tokens ELSE 0 END) AS output_tokens,
+                    COUNT(*) AS total_calls,
+                    SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_calls
+                FROM token_usage_events
+                {hr_where}
+                GROUP BY hour_local
+                """,
+                hr_params,
+            ) as cur:
+                hourly_map = {str(r["hour_local"]): dict(r) for r in await cur.fetchall()}
+
+            # 6. Recent call events with full filter support (including Chinese scene label search)
+            rec_clauses: list[str] = []
+            rec_params: list[Any] = []
+            if selected_hour:
+                rec_clauses.append("hour_local = ?")
+                rec_params.append(selected_hour)
+            elif selected_date:
+                rec_clauses.append("day_local = ?")
+                rec_params.append(selected_date)
+            else:
+                if window_start:
+                    rec_clauses.append("day_local >= ?")
+                    rec_params.append(window_start)
+                if window_end:
+                    rec_clauses.append("day_local <= ?")
+                    rec_params.append(window_end)
+            if clean_scene:
+                rec_clauses.append("scene = ?")
+                rec_params.append(clean_scene)
+            if clean_model:
+                rec_clauses.append("model_key = ?")
+                rec_params.append(clean_model)
+            if clean_status == "ok":
+                rec_clauses.append("status = 'ok'")
+            elif clean_status == "error":
+                rec_clauses.append("status = 'error'")
+            elif clean_status == "unconfirmed":
+                rec_clauses.append("usage_source = 'unconfirmed'")
+            elif clean_status == "low_cache":
+                rec_clauses.append(
+                    "usage_source = 'reported' AND cache_reported = 1 AND input_tokens > 0 "
+                    "AND (cached_input_tokens * 100.0 / input_tokens) < 20.0"
+                )
+            if clean_q:
+                q_low = clean_q.lower()
+                like_pat = f"%{_escape_like_pattern(q_low)}%"
+                matched_scenes = [
+                    sk for sk, sm in SCENE_CATALOG.items() if q_low in sm["label"].lower()
+                ]
+                q_parts = [
+                    "LOWER(scene) LIKE ? ESCAPE '\\'",
+                    "LOWER(model_key) LIKE ? ESCAPE '\\'",
+                    "LOWER(provider_name) LIKE ? ESCAPE '\\'",
+                    "LOWER(model_name) LIKE ? ESCAPE '\\'",
+                    "LOWER(platform) LIKE ? ESCAPE '\\'",
+                    "LOWER(media_key) LIKE ? ESCAPE '\\'",
+                    "LOWER(error_type) LIKE ? ESCAPE '\\'",
+                ]
+                rec_params.extend([like_pat] * 7)
+                if matched_scenes:
+                    ph = ",".join("?" for _ in matched_scenes)
+                    q_parts.append(f"scene IN ({ph})")
+                    rec_params.extend(matched_scenes)
+                rec_clauses.append(f"({' OR '.join(q_parts)})")
+
+            rec_where = f"WHERE {' AND '.join(rec_clauses)}" if rec_clauses else ""
+            async with conn.execute(
+                f"""
+                SELECT
+                    id, created_at, day_local, hour_local, scene, call_kind,
+                    model_key, provider_name, model_name, status, error_type,
+                    usage_source, input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens, cache_reported,
+                    latency_ms, platform, media_key, meta_json
+                FROM token_usage_events
+                {rec_where}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                rec_params + [eff_limit],
+            ) as cur:
+                recent_raw_rows = [dict(r) for r in await cur.fetchall()]
+
+        # Build filter options from all rows in window (before scene/model drill-down)
+        seen_scenes: set[str] = {str(r["scene"]) for r in all_window_rows if r.get("scene")}
+        seen_models: set[str] = {str(r["model_key"]) for r in all_window_rows if r.get("model_key")}
+        if clean_scene:
+            seen_scenes.add(clean_scene)
+        if clean_model:
+            seen_models.add(clean_model)
+        catalog_order = {k: i for i, k in enumerate(SCENE_CATALOG.keys())}
+        sorted_scenes = sorted(seen_scenes, key=lambda k: (catalog_order.get(k, 999), k))
+        filter_scenes = [{"key": sk, "label": get_scene_label(sk)} for sk in sorted_scenes]
+        filter_models = sorted(seen_models)
+
+        # Apply scene/model filters for daily series
+        filtered_window_rows = [
+            r
+            for r in all_window_rows
+            if (not clean_scene or str(r["scene"]) == clean_scene)
+            and (not clean_model or str(r["model_key"]) == clean_model)
+        ]
+
+        # Build daily series (continuous calendar days for bounded windows)
+        by_day_acc: dict[str, dict[str, int]] = {}
+        for r in filtered_window_rows:
+            d = str(r["day_local"])
+            acc = by_day_acc.setdefault(d, self._empty_usage_acc())
+            self._accumulate_usage_row(acc, r)
+
+        if window_start and window_end:
+            d_start = self._parse_iso_date(window_start) or today_date
+            d_end = self._parse_iso_date(window_end) or today_date
+            day_keys: list[str] = []
+            cur_d = d_start
+            while cur_d <= d_end:
+                day_keys.append(cur_d.isoformat())
+                cur_d += timedelta(days=1)
+        else:
+            day_keys = sorted(by_day_acc.keys()) if by_day_acc else [today_str]
+
+        daily: list[dict[str, Any]] = []
+        for dk in day_keys:
+            acc = by_day_acc.get(dk, self._empty_usage_acc())
+            uncached = max(0, acc["input_tokens"] - acc["cached_input_tokens"])
+            avg_lat = round(acc["latency_ms_sum"] / acc["total_calls"]) if acc["total_calls"] > 0 else 0
+            daily.append(
+                {
+                    "day": dk,
+                    "label": dk[5:] if len(dk) == 10 else dk,
+                    "total_tokens": acc["total_tokens"],
+                    "input_tokens": acc["input_tokens"],
+                    "uncached_input_tokens": uncached,
+                    "cached_input_tokens": acc["cached_input_tokens"],
+                    "output_tokens": acc["output_tokens"],
+                    "reasoning_tokens": acc["reasoning_tokens"],
+                    "total_calls": acc["total_calls"],
+                    "reported_calls": acc["reported_calls"],
+                    "unconfirmed_calls": acc["unconfirmed_calls"],
+                    "error_calls": acc["error_calls"],
+                    "avg_latency_ms": avg_lat,
+                }
+            )
+
+        # Build summary, by_scene, by_model from active scope (hour > date > window)
+        if hour_scope_rows is not None:
+            scope_rows = hour_scope_rows
+        elif selected_date:
+            scope_rows = [r for r in filtered_window_rows if str(r["day_local"]) == selected_date]
+        else:
+            scope_rows = filtered_window_rows
+
+        summary_acc = self._empty_usage_acc()
+        scene_accs: dict[str, tuple[str, dict[str, int]]] = {}
+        model_accs: dict[str, tuple[str, str, dict[str, int]]] = {}
+        for r in scope_rows:
+            self._accumulate_usage_row(summary_acc, r)
+            sc = str(r["scene"])
+            ck = str(r["call_kind"] or get_scene_call_kind(sc))
+            if sc not in scene_accs:
+                scene_accs[sc] = (ck, self._empty_usage_acc())
+            self._accumulate_usage_row(scene_accs[sc][1], r)
+
+            mk = str(r["model_key"] or "默认模型")
+            pn = str(r["provider_name"] or "")
+            mn = str(r["model_name"] or "")
+            if mk not in model_accs:
+                model_accs[mk] = (pn, mn, self._empty_usage_acc())
+            self._accumulate_usage_row(model_accs[mk][2], r)
+
+        s_total = summary_acc["total_tokens"]
+        s_in = summary_acc["input_tokens"]
+        s_cached = summary_acc["cached_input_tokens"]
+        s_calls = summary_acc["total_calls"]
+        s_rep = summary_acc["reported_calls"]
+        s_unconf = summary_acc["unconfirmed_calls"]
+        llm_calls = s_rep + s_unconf
+
+        summary = {
+            "total_tokens": s_total,
+            "input_tokens": s_in,
+            "uncached_input_tokens": max(0, s_in - s_cached),
+            "cached_input_tokens": s_cached,
+            "cache_write_tokens": summary_acc["cache_write_tokens"],
+            "output_tokens": summary_acc["output_tokens"],
+            "reasoning_tokens": summary_acc["reasoning_tokens"],
+            "total_calls": s_calls,
+            "ok_calls": summary_acc["ok_calls"],
+            "error_calls": summary_acc["error_calls"],
+            "reported_calls": s_rep,
+            "unconfirmed_calls": s_unconf,
+            "non_token_calls": summary_acc["non_token_calls"],
+            "avg_tokens_per_call": round(s_total / s_rep, 1) if s_rep > 0 else 0.0,
+            "avg_latency_ms": round(summary_acc["latency_ms_sum"] / s_calls) if s_calls > 0 else 0,
+            "cache_reported_calls": summary_acc["cache_reported_calls"],
+            "cache_input_tokens": summary_acc["cache_input_tokens"],
+            "cache_hit_rate": self._compute_cache_hit_rate(s_cached, summary_acc["cache_input_tokens"]),
+            "confirmed_rate": round((s_rep * 100.0) / llm_calls, 1) if llm_calls > 0 else None,
+        }
+
+        # Comparison compares full window total against previous window; suppress distorted
+        # period-over-period delta when drilled down to a single hour slice.
+        eff_comp_label = "" if selected_hour else comp_label
+        window_acc = self._empty_usage_acc()
+        for r in filtered_window_rows:
+            self._accumulate_usage_row(window_acc, r)
+        cur_comp_tokens = window_acc["total_tokens"] if not (eff_period in ("today", "date")) else s_total
+        cur_comp_calls = window_acc["total_calls"] if not (eff_period in ("today", "date")) else s_calls
+        delta_tokens = cur_comp_tokens - prev_total_tokens if eff_comp_label else 0
+        delta_calls = cur_comp_calls - prev_total_calls if eff_comp_label else 0
+        delta_pct = (
+            round((delta_tokens * 100.0) / prev_total_tokens, 1)
+            if (eff_comp_label and prev_total_tokens > 0)
+            else None
+        )
+        comparison = {
+            "label": eff_comp_label,
+            "prev_total_tokens": prev_total_tokens if eff_comp_label else 0,
+            "delta_tokens": delta_tokens,
+            "delta_pct": delta_pct,
+            "prev_total_calls": prev_total_calls if eff_comp_label else 0,
+            "delta_calls": delta_calls,
+        }
+
+        # Hourly output
+        hourly: list[dict[str, Any]] = []
+        for hk, hlabel, hday in hr_meta:
+            hr_row = hourly_map.get(hk) or {}
+            hourly.append(
+                {
+                    "hour_key": hk,
+                    "label": hlabel,
+                    "day": hday,
+                    "total_tokens": int(hr_row.get("total_tokens", 0) or 0),
+                    "input_tokens": int(hr_row.get("input_tokens", 0) or 0),
+                    "cached_input_tokens": int(hr_row.get("cached_input_tokens", 0) or 0),
+                    "output_tokens": int(hr_row.get("output_tokens", 0) or 0),
+                    "total_calls": int(hr_row.get("total_calls", 0) or 0),
+                    "error_calls": int(hr_row.get("error_calls", 0) or 0),
+                }
+            )
+
+        # by_scene
+        by_scene: list[dict[str, Any]] = []
+        for sc, (ck, acc) in scene_accs.items():
+            sc_tot = acc["total_tokens"]
+            sc_rep = acc["reported_calls"]
+            sc_calls = acc["total_calls"]
+            by_scene.append(
+                {
+                    "scene": sc,
+                    "label": get_scene_label(sc),
+                    "call_kind": ck,
+                    "total_tokens": sc_tot,
+                    "input_tokens": acc["input_tokens"],
+                    "cached_input_tokens": acc["cached_input_tokens"],
+                    "output_tokens": acc["output_tokens"],
+                    "reasoning_tokens": acc["reasoning_tokens"],
+                    "total_calls": sc_calls,
+                    "reported_calls": sc_rep,
+                    "unconfirmed_calls": acc["unconfirmed_calls"],
+                    "non_token_calls": acc["non_token_calls"],
+                    "error_calls": acc["error_calls"],
+                    "avg_tokens_per_call": round(sc_tot / sc_rep, 1) if sc_rep > 0 else 0.0,
+                    "avg_latency_ms": round(acc["latency_ms_sum"] / sc_calls) if sc_calls > 0 else 0,
+                    "cache_hit_rate": self._compute_cache_hit_rate(
+                        acc["cached_input_tokens"], acc["cache_input_tokens"]
+                    ),
+                    "share_pct": round((sc_tot * 100.0) / s_total, 1) if s_total > 0 else 0.0,
+                }
+            )
+        by_scene.sort(key=lambda it: (it["total_tokens"], it["total_calls"], it["scene"]), reverse=True)
+
+        # by_model
+        by_model: list[dict[str, Any]] = []
+        for mk, (pn, mn, acc) in model_accs.items():
+            m_tot = acc["total_tokens"]
+            m_rep = acc["reported_calls"]
+            m_calls = acc["total_calls"]
+            by_model.append(
+                {
+                    "model_key": mk,
+                    "provider_name": pn,
+                    "model_name": mn,
+                    "total_tokens": m_tot,
+                    "input_tokens": acc["input_tokens"],
+                    "cached_input_tokens": acc["cached_input_tokens"],
+                    "output_tokens": acc["output_tokens"],
+                    "reasoning_tokens": acc["reasoning_tokens"],
+                    "total_calls": m_calls,
+                    "reported_calls": m_rep,
+                    "unconfirmed_calls": acc["unconfirmed_calls"],
+                    "non_token_calls": acc["non_token_calls"],
+                    "error_calls": acc["error_calls"],
+                    "avg_tokens_per_call": round(m_tot / m_rep, 1) if m_rep > 0 else 0.0,
+                    "avg_latency_ms": round(acc["latency_ms_sum"] / m_calls) if m_calls > 0 else 0,
+                    "cache_hit_rate": self._compute_cache_hit_rate(
+                        acc["cached_input_tokens"], acc["cache_input_tokens"]
+                    ),
+                    "share_pct": round((m_tot * 100.0) / s_total, 1) if s_total > 0 else 0.0,
+                }
+            )
+        by_model.sort(key=lambda it: (it["total_tokens"], it["total_calls"], it["model_key"]), reverse=True)
+
+        # recent
+        recent: list[dict[str, Any]] = []
+        for r in recent_raw_rows:
+            sc = str(r["scene"] or "")
+            c_rep = bool(r["cache_reported"])
+            r_in = int(r["input_tokens"] or 0)
+            r_cached = int(r["cached_input_tokens"] or 0)
+            r_hit = (
+                self._compute_cache_hit_rate(r_cached, r_in)
+                if (c_rep and str(r["usage_source"]) == "reported" and r_in > 0)
+                else None
+            )
+            try:
+                meta_obj = json.loads(str(r["meta_json"] or "{}"))
+                if not isinstance(meta_obj, dict):
+                    meta_obj = {}
+            except (json.JSONDecodeError, TypeError, ValueError):
+                meta_obj = {}
+            recent.append(
+                {
+                    "id": int(r["id"] or 0),
+                    "created_at": float(r["created_at"] or 0.0),
+                    "day_local": str(r["day_local"] or ""),
+                    "hour_local": str(r["hour_local"] or ""),
+                    "scene": sc,
+                    "scene_label": get_scene_label(sc),
+                    "call_kind": str(r["call_kind"] or "llm"),
+                    "model_key": str(r["model_key"] or ""),
+                    "provider_name": str(r["provider_name"] or ""),
+                    "model_name": str(r["model_name"] or ""),
+                    "status": str(r["status"] or "ok"),
+                    "error_type": str(r["error_type"] or ""),
+                    "usage_source": str(r["usage_source"] or "unconfirmed"),
+                    "input_tokens": r_in,
+                    "cached_input_tokens": r_cached,
+                    "cache_write_tokens": int(r["cache_write_tokens"] or 0),
+                    "output_tokens": int(r["output_tokens"] or 0),
+                    "reasoning_tokens": int(r["reasoning_tokens"] or 0),
+                    "total_tokens": int(r["total_tokens"] or 0),
+                    "cache_reported": c_rep,
+                    "cache_hit_rate": r_hit,
+                    "latency_ms": int(r["latency_ms"] or 0),
+                    "platform": str(r["platform"] or ""),
+                    "media_key": str(r["media_key"] or ""),
+                    "meta": meta_obj,
+                }
+            )
+
+        b_map = budget if isinstance(budget, Mapping) else {}
+        soft_cap = int(b_map.get("soft_cap", 120_000))
+        hard_cap = int(b_map.get("hard_cap", 250_000))
+
+        return {
+            "ok": True,
+            "generated_at": now_dt.isoformat(timespec="seconds"),
+            "period": eff_period,
+            "selected_date": selected_date,
+            "selected_hour": selected_hour,
+            "timezone": str(tz_name or "Asia/Shanghai"),
+            "budget": {
+                "today_tokens": today_tokens,
+                "soft_cap": soft_cap,
+                "hard_cap": hard_cap,
+            },
+            "summary": summary,
+            "comparison": comparison,
+            "daily": daily,
+            "hourly": hourly,
+            "by_scene": by_scene,
+            "by_model": by_model,
+            "recent": recent,
+            "filters": {
+                "scenes": filter_scenes,
+                "models": filter_models,
+            },
+        }
+
+    @classmethod
+    def _companion_bucket_from_acc(cls, acc: Mapping[str, int]) -> dict[str, Any]:
+        calls = int(acc.get("total_calls", 0) or 0)
+        rep_calls = int(acc.get("reported_calls", 0) or 0)
+        tot = int(acc.get("total_tokens", 0) or 0)
+        inp = int(acc.get("input_tokens", 0) or 0)
+        out = int(acc.get("output_tokens", 0) or 0)
+        cached = int(acc.get("cached_input_tokens", 0) or 0)
+        c_write = int(acc.get("cache_write_tokens", 0) or 0)
+        c_in = int(acc.get("cache_input_tokens", 0) or 0)
+        c_rep_calls = int(acc.get("cache_reported_calls", 0) or 0)
+        lat_sum = int(acc.get("latency_ms_sum", 0) or 0)
+        has_reported = rep_calls > 0
+        return {
+            "calls": calls,
+            "tokens": tot if has_reported else None,
+            "total_tokens": tot if has_reported else None,
+            "reported_tokens": tot if has_reported else None,
+            "estimated_tokens": 0,
+            "input_tokens": inp if has_reported else None,
+            "output_tokens": out if has_reported else None,
+            "cached_input_tokens": cached if c_rep_calls > 0 else None,
+            "cache_creation_tokens": c_write if c_rep_calls > 0 else None,
+            "cache_input_tokens": c_in,
+            "cache_reported_calls": c_rep_calls,
+            "cache_hit_reported": c_rep_calls > 0,
+            "failures": int(acc.get("error_calls", 0) or 0),
+            "errors": int(acc.get("error_calls", 0) or 0),
+            "unconfirmed_calls": int(acc.get("unconfirmed_calls", 0) or 0),
+            "usage_reported_calls": rep_calls,
+            "elapsed_ms": lat_sum,
+            "avg_latency_ms": round(lat_sum / calls) if calls > 0 else None,
+        }
+
+    async def get_token_usage_summary_dict(
+        self,
+        *,
+        tz_name: str = "Asia/Shanghai",
+        recent_limit: int = 80,
+    ) -> dict[str, Any]:
+        """Return cross-plugin summary dict compatible with `private_companion`'s `token_sources.py`."""
+        tz = _local_tzinfo(tz_name)
+        eff_recent = max(1, min(200, int(recent_limit or 80)))
+        async with self._lock:
+            conn = self._require_conn()
+            all_rows = await self._fetch_combined_day_groups_locked(conn)
+            async with conn.execute(
+                """
+                SELECT
+                    hour_local,
+                    SUM(CASE WHEN usage_source = 'reported' THEN input_tokens ELSE 0 END) AS input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN cached_input_tokens ELSE 0 END) AS cached_input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN cache_write_tokens ELSE 0 END) AS cache_write_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN output_tokens ELSE 0 END) AS output_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN reasoning_tokens ELSE 0 END) AS reasoning_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN total_tokens ELSE 0 END) AS total_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN input_tokens ELSE 0 END) AS cache_input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN 1 ELSE 0 END) AS cache_reported_calls,
+                    COUNT(*) AS total_calls,
+                    SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_calls,
+                    SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_calls,
+                    SUM(CASE WHEN usage_source = 'reported' THEN 1 ELSE 0 END) AS reported_calls,
+                    SUM(CASE WHEN usage_source = 'unconfirmed' THEN 1 ELSE 0 END) AS unconfirmed_calls,
+                    SUM(CASE WHEN usage_source = 'non_token' THEN 1 ELSE 0 END) AS non_token_calls,
+                    SUM(latency_ms) AS latency_ms_sum
+                FROM token_usage_events
+                GROUP BY hour_local
+                ORDER BY hour_local DESC
+                LIMIT 336
+                """
+            ) as cur:
+                hour_rows = [dict(r) for r in await cur.fetchall()]
+
+            async with conn.execute(
+                """
+                SELECT
+                    created_at, scene, model_key, status, usage_source,
+                    input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, total_tokens, cache_reported, latency_ms
+                FROM token_usage_events
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (eff_recent,),
+            ) as cur:
+                rec_rows = [dict(r) for r in await cur.fetchall()]
+
+        totals_acc = self._empty_usage_acc()
+        by_provider_acc: dict[str, dict[str, int]] = {}
+        by_task_acc: dict[str, dict[str, int]] = {}
+        by_day_acc: dict[str, dict[str, int]] = {}
+        by_day_provider_acc: dict[str, dict[str, dict[str, int]]] = {}
+        by_day_task_acc: dict[str, dict[str, dict[str, int]]] = {}
+
+        for r in all_rows:
+            day = str(r["day_local"] or "")
+            prov = str(r["model_key"] or "默认模型")
+            task = get_scene_label(str(r["scene"] or ""))
+            self._accumulate_usage_row(totals_acc, r)
+            self._accumulate_usage_row(by_provider_acc.setdefault(prov, self._empty_usage_acc()), r)
+            self._accumulate_usage_row(by_task_acc.setdefault(task, self._empty_usage_acc()), r)
+            if day:
+                self._accumulate_usage_row(by_day_acc.setdefault(day, self._empty_usage_acc()), r)
+                self._accumulate_usage_row(
+                    by_day_provider_acc.setdefault(day, {}).setdefault(prov, self._empty_usage_acc()),
+                    r,
+                )
+                self._accumulate_usage_row(
+                    by_day_task_acc.setdefault(day, {}).setdefault(task, self._empty_usage_acc()),
+                    r,
+                )
+
+        by_provider = [
+            {"key": k, **self._companion_bucket_from_acc(v)} for k, v in by_provider_acc.items()
+        ]
+        by_provider.sort(key=lambda x: (x["tokens"] or 0, x["calls"], x["key"]), reverse=True)
+
+        by_task = [
+            {"key": k, **self._companion_bucket_from_acc(v)} for k, v in by_task_acc.items()
+        ]
+        by_task.sort(key=lambda x: (x["tokens"] or 0, x["calls"], x["key"]), reverse=True)
+
+        by_day = [
+            {"key": d, **self._companion_bucket_from_acc(by_day_acc[d])}
+            for d in sorted(by_day_acc.keys())
+        ]
+        by_day_provider = {
+            d: [{"key": k, **self._companion_bucket_from_acc(v)} for k, v in pm.items()]
+            for d, pm in sorted(by_day_provider_acc.items())
+        }
+        by_day_task = {
+            d: [{"key": k, **self._companion_bucket_from_acc(v)} for k, v in tm.items()]
+            for d, tm in sorted(by_day_task_acc.items())
+        }
+        by_hour = [
+            {"key": str(hr["hour_local"]), **self._companion_bucket_from_acc(hr)}
+            for hr in reversed(hour_rows)
+        ]
+
+        # Oldest->newest so `private_companion` `_recent()` reversing yields newest-first
+        recent: list[dict[str, Any]] = []
+        for r in reversed(rec_rows):
+            ts = float(r["created_at"] or 0.0)
+            iso_t = datetime.fromtimestamp(ts, tz=tz).isoformat(timespec="seconds") if ts > 0 else ""
+            is_rep = str(r["usage_source"]) == "reported"
+            c_rep = bool(r["cache_reported"]) and is_rep
+            recent.append(
+                {
+                    "ts": ts,
+                    "time": iso_t,
+                    "task": get_scene_label(str(r["scene"] or "")),
+                    "provider": str(r["model_key"] or "默认模型"),
+                    "success": str(r["status"]) != "error",
+                    "tokens": int(r["total_tokens"] or 0) if is_rep else None,
+                    "total_tokens": int(r["total_tokens"] or 0) if is_rep else None,
+                    "reported_tokens": int(r["total_tokens"] or 0) if is_rep else None,
+                    "estimated_tokens": 0,
+                    "input_tokens": int(r["input_tokens"] or 0) if is_rep else None,
+                    "output_tokens": int(r["output_tokens"] or 0) if is_rep else None,
+                    "cached_input_tokens": int(r["cached_input_tokens"] or 0) if c_rep else None,
+                    "cache_creation_tokens": int(r["cache_write_tokens"] or 0) if c_rep else None,
+                    "cache_hit_reported": c_rep,
+                    "latency_ms": int(r["latency_ms"] or 0),
+                    "elapsed_ms": int(r["latency_ms"] or 0),
+                    "usage_availability": "reported" if is_rep else "unavailable",
+                }
+            )
+
+        return {
+            "available": True,
+            "display_name": "我会陪你刷视频",
+            "totals": self._companion_bucket_from_acc(totals_acc),
+            "by_provider": by_provider,
+            "by_task": by_task,
+            "by_day": by_day,
+            "by_day_provider": by_day_provider,
+            "by_day_task": by_day_task,
+            "by_hour": by_hour,
+            "recent": recent,
+        }
+
+    # ------------------------------------------------------------------
+    # Bilibili Global Atomic Write Budget & Outbound Guard Queries
+    # ------------------------------------------------------------------
+
+    async def reserve_bili_write_slot(
+        self,
+        channel: str,
+        *,
+        max_per_minute: int = 8,
+        max_per_day: int = 60,
+        tz_name: str = "Asia/Shanghai",
+    ) -> tuple[bool, int | None, str]:
+        """Atomically reserve 1 global Bilibili write slot under minute & daily hard caps."""
+        now = float(self._clock())
+        day_local = datetime.fromtimestamp(now, tz=_local_tzinfo(tz_name)).strftime("%Y-%m-%d")
+        clean_ch = str(channel or "comment").strip().lower()[:48] or "comment"
+        min_cap = max(1, int(max_per_minute or 8))
+        day_cap = int(max_per_day)
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM bili_write_budget
+                WHERE refunded = 0 AND created_at >= ?
+                """,
+                (now - 60.0,),
+            ) as cur:
+                row_m = await cur.fetchone()
+                min_used = int(row_m["cnt"] or 0) if row_m is not None else 0
+            if min_used >= min_cap:
+                return False, None, f"minute_cap_reached:{min_used}/{min_cap}"
+
+            if not is_unlimited_cap(day_cap):
+                eff_day_cap = max(1, day_cap)
+                async with conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM bili_write_budget
+                    WHERE refunded = 0 AND day_local = ?
+                    """,
+                    (day_local,),
+                ) as cur:
+                    row_d = await cur.fetchone()
+                    day_used = int(row_d["cnt"] or 0) if row_d is not None else 0
+                if day_used >= eff_day_cap:
+                    return False, None, f"day_cap_reached:{day_used}/{eff_day_cap}"
+
+            async with conn.execute(
+                """
+                INSERT INTO bili_write_budget (channel, day_local, created_at, refunded)
+                VALUES (?, ?, ?, 0)
+                """,
+                (clean_ch, day_local, now),
+            ) as cur:
+                res_id = int(cur.lastrowid or 0)
+            # Prune records older than 7 days to keep table compact
+            async with conn.execute(
+                "DELETE FROM bili_write_budget WHERE created_at < ?",
+                (now - 7.0 * 86_400.0,),
+            ):
+                pass
+            await conn.commit()
+        return True, res_id, ""
+
+    async def refund_bili_write_slot(self, reservation_id: int | None) -> bool:
+        """Refund a previously reserved write slot ONLY when non-delivery is confirmed."""
+        if reservation_id is None or isinstance(reservation_id, bool):
+            return False
+        try:
+            rid = int(reservation_id)
+        except (TypeError, ValueError):
+            return False
+        if rid <= 0:
+            return False
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "UPDATE bili_write_budget SET refunded = 1 WHERE id = ? AND refunded = 0",
+                (rid,),
+            ) as cur:
+                changed = int(cur.rowcount or 0) > 0
+            await conn.commit()
+        return changed
+
+    async def get_bili_write_budget_snapshot(
+        self,
+        *,
+        max_per_minute: int = 8,
+        max_per_day: int = 60,
+        tz_name: str = "Asia/Shanghai",
+    ) -> dict[str, int]:
+        """Return current minute & daily Bilibili global write budget usage."""
+        now = float(self._clock())
+        day_local = datetime.fromtimestamp(now, tz=_local_tzinfo(tz_name)).strftime("%Y-%m-%d")
+        min_cap = max(1, int(max_per_minute or 8))
+        day_cap = -1 if is_unlimited_cap(int(max_per_day)) else max(1, int(max_per_day))
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT COUNT(*) AS cnt FROM bili_write_budget WHERE refunded = 0 AND created_at >= ?",
+                (now - 60.0,),
+            ) as cur:
+                r_min = await cur.fetchone()
+                min_used = int(r_min["cnt"] or 0) if r_min is not None else 0
+            async with conn.execute(
+                "SELECT COUNT(*) AS cnt FROM bili_write_budget WHERE refunded = 0 AND day_local = ?",
+                (day_local,),
+            ) as cur:
+                r_day = await cur.fetchone()
+                day_used = int(r_day["cnt"] or 0) if r_day is not None else 0
+        return {
+            "minute_used": min_used,
+            "minute_limit": min_cap,
+            "day_used": day_used,
+            "day_limit": day_cap,
+        }
+
+    async def list_recent_outbound_bili_comments(
+        self,
+        *,
+        limit: int = 30,
+        hours: int = 24,
+    ) -> list[str]:
+        """Return recent non-empty outbound Bilibili reply texts for repetition detection."""
+        cutoff = float(self._clock()) - max(1, int(hours or 24)) * 3600.0
+        eff_limit = max(1, min(100, int(limit or 30)))
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT reply_text
+                FROM replied_comments
+                WHERE decision = 'reply'
+                  AND reply_text != ''
+                  AND created_at >= ?
+                ORDER BY created_at DESC, rpid DESC
+                LIMIT ?
+                """,
+                (cutoff, eff_limit),
+            ) as cur:
+                rows = await cur.fetchall()
+        return [str(r["reply_text"] or "").strip() for r in rows if str(r["reply_text"] or "").strip()]
+
+    async def count_bili_replies_for_target(
+        self,
+        *,
+        oid: int = 0,
+        user_mid: str | int = 0,
+        hours: int = 24,
+    ) -> dict[str, int]:
+        """Count recent Bilibili `decision='reply'` interactions per video (`oid`) and per user (`sender_mid`)."""
+        cutoff = float(self._clock()) - max(1, int(hours or 24)) * 3600.0
+        eff_oid = max(0, int(oid or 0))
+        eff_mid = str(user_mid or "").strip()
+        if eff_mid == "0":
+            eff_mid = ""
+
+        oid_count = 0
+        user_count = 0
+        async with self._lock:
+            conn = self._require_conn()
+            if eff_oid > 0:
+                async with conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM replied_comments
+                    WHERE decision = 'reply'
+                      AND oid = ?
+                      AND created_at >= ?
+                    """,
+                    (eff_oid, cutoff),
+                ) as cur:
+                    r_oid = await cur.fetchone()
+                    oid_count = int(r_oid["cnt"] or 0) if r_oid is not None else 0
+            if eff_mid:
+                async with conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM replied_comments
+                    WHERE decision = 'reply'
+                      AND sender_mid = ?
+                      AND created_at >= ?
+                    """,
+                    (eff_mid, cutoff),
+                ) as cur:
+                    r_usr = await cur.fetchone()
+                    user_count = int(r_usr["cnt"] or 0) if r_usr is not None else 0
+        return {"oid_count": oid_count, "user_count": user_count}

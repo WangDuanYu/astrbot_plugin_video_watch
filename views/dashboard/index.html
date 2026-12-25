@@ -32,7 +32,7 @@
                 <span class="eyebrow">
                   <span class="eyebrow-dot" aria-hidden="true"></span>
                   <span>视频陪伴</span>
-                  <span id="plugin-version">v1.4.0</span>
+                  <span id="plugin-version">v1.5.4</span>
                 </span>
               </div>
               <span class="brand-subtitle">抖音 · 哔哩哔哩刷视频、状态门禁、口味记忆与 QQ 智能分享</span>
@@ -127,6 +127,10 @@
           <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="settings" id="tab-btn-settings">
             <span class="tab-index">05</span>
             <span>分享与详细设置</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="usage" id="tab-btn-usage">
+            <span class="tab-index">06</span>
+            <span>用量统计</span>
           </button>
         </nav>
       </div>
@@ -279,6 +283,30 @@
               <span id="bili-auto-refresh-meta" class="muted-text text-xs">免重扫静默续期</span>
             </div>
 
+            <section class="room-access" aria-labelledby="room-access-title">
+              <div class="dm-strip">
+                <div class="dm-strip-info">
+                  <span class="dm-strip-title" id="room-access-title">一起看 · 播放授权</span>
+                </div>
+                <button id="room-access-toggle" type="button" class="btn btn-ghost btn-sm"
+                        aria-controls="room-access-panel" aria-expanded="false">管理</button>
+              </div>
+              <div id="room-access-panel" hidden>
+                <p class="muted-text text-xs">允许选中的私聊窗口使用当前 B 站账号解析高清播放地址。默认授权 2 小时，也可选 24 小时或长期有效（重启后保留），换号、退出或撤销后失效。</p>
+                <div class="room-access-duration-row">
+                  <label class="text-xs muted-text" for="room-access-duration">新授权有效期</label>
+                  <select id="room-access-duration" class="select room-access-select">
+                    <option value="2h" selected>2 小时（默认）</option>
+                    <option value="24h">24 小时</option>
+                    <option value="never">长期有效（不自动过期）</option>
+                  </select>
+                </div>
+                <p class="room-access-state text-xs" id="room-access-state" role="status"></p>
+                <div id="room-access-list"></div>
+                <button id="room-access-refresh" type="button" class="btn btn-ghost btn-xs">刷新窗口</button>
+              </div>
+            </section>
+
             <div class="dm-strip">
               <div class="dm-strip-info">
                 <span class="dm-strip-title">QQ 智能分享</span>
@@ -301,6 +329,7 @@
                   <div class="platform-name-row">
                     <h4>抖音</h4>
                     <span id="dy-account-pill" class="status-pill pill-neutral">检查中</span>
+                    <span id="dy-cdp-badge" class="mini-badge is-running" hidden>已接管本机浏览器</span>
                   </div>
                   <p class="platform-sub">支持视频/图文看懂、热榜推荐与可选站内私信卡片</p>
                 </div>
@@ -317,6 +346,14 @@
                 <div class="account-name" id="dy-nickname">尚未登录抖音账号</div>
                 <div class="account-status-text" id="dy-status-text">建议使用专用小号扫码并与自己互关</div>
               </div>
+            </div>
+
+            <div id="dy-cooldown-strip" class="dy-cooldown-strip" hidden>
+              <div class="dy-cooldown-copy">
+                <strong id="dy-cooldown-title">抖音浏览器安全冷却中</strong>
+                <p id="dy-cooldown-scope" class="muted-text text-xs">仅暂停抖音自动刷片与抖音私信；粘贴抖音链接看片、抖音热榜与 B 站全链路均 100% 正常可用。</p>
+              </div>
+              <button id="btn-dy-reset-cooldown" type="button" class="btn btn-warning btn-xs">解除冷却</button>
             </div>
 
             <div class="dm-strip">
@@ -405,6 +442,69 @@
             <div id="share-mode-summary" class="share-summary-chips"></div>
           </article>
         </div>
+
+        <!-- B 站风控治理与只读保护 -->
+        <article id="card-bili-risk-hub" class="card bili-risk-card">
+          <div class="bili-risk-head">
+            <div class="bili-risk-title-wrap">
+              <span class="bili-risk-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <path d="M10 2.5L16.5 5.1V9.6C16.5 13.7 13.7 16.8 10 18C6.3 16.8 3.5 13.7 3.5 9.6V5.1L10 2.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                  <path d="M7.4 10.1L9.2 11.9L12.8 8.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+              <div>
+                <div class="platform-name-row">
+                  <h3>B 站风控治理与只读保护</h3>
+                  <span id="bili-risk-mode-pill" class="status-pill pill-success">正常读写</span>
+                  <span id="bili-risk-quiet-pill" class="mini-badge" hidden>作息静默未启用</span>
+                </div>
+                <p id="bili-risk-subtitle" class="panel-sub">账号级共享冷却、全局写预算、自适应轮询地板与吞评自动保护均在实时守护</p>
+              </div>
+            </div>
+            <div class="bili-risk-actions">
+              <button id="btn-bili-emergency-ro" type="button" class="btn btn-warning btn-sm">切入紧急只读</button>
+              <button id="btn-bili-risk-clear-cooldowns" type="button" class="btn btn-ghost btn-sm">清空全部冷却</button>
+            </div>
+          </div>
+
+          <div id="bili-risk-alert-banner" class="bili-risk-alert-banner" hidden>
+            <strong id="bili-risk-alert-title">风控保护提示</strong>
+            <span id="bili-risk-alert-text" class="text-xs"></span>
+          </div>
+
+          <div class="bili-risk-grid">
+            <div class="bili-risk-tile">
+              <span class="bili-risk-tile-label">全局写预算</span>
+              <span id="bili-risk-budget-val" class="bili-risk-tile-val tabular">0 / 8 · 今日 0 / 60</span>
+              <span id="bili-risk-budget-sub" class="bili-risk-tile-sub">分钟 / 今日原子写配额</span>
+            </div>
+            <div class="bili-risk-tile">
+              <span class="bili-risk-tile-label">账号与全层冷却</span>
+              <span id="bili-risk-cooldown-val" class="bili-risk-tile-val">全线畅通</span>
+              <span id="bili-risk-cooldown-sub" class="bili-risk-tile-sub">账号总线与接口层无活跃冷却</span>
+            </div>
+            <div class="bili-risk-tile">
+              <span class="bili-risk-tile-label">自适应轮询地板</span>
+              <span id="bili-risk-floor-val" class="bili-risk-tile-val">基准正常</span>
+              <span id="bili-risk-floor-sub" class="bili-risk-tile-sub">评论 / 私信按标准节奏运行</span>
+            </div>
+            <div class="bili-risk-tile">
+              <span class="bili-risk-tile-label">吞评警戒与告警</span>
+              <span id="bili-risk-shadow-val" class="bili-risk-tile-val tabular">0 / 2 次</span>
+              <span id="bili-risk-shadow-sub" class="bili-risk-tile-sub">连续仅自己可见计数</span>
+            </div>
+          </div>
+
+          <div id="bili-risk-cooldown-chips" class="bili-risk-cooldown-chips" hidden></div>
+
+          <details id="bili-risk-endpoints-details" class="bili-risk-endpoints">
+            <summary id="bili-risk-endpoints-summary">最近 5 分钟 B 站请求归因（Top 8）</summary>
+            <div id="bili-risk-endpoints-list" class="bili-risk-endpoints-list">
+              <div class="muted-text text-xs">暂无近 5 分钟 B 站接口调用记录</div>
+            </div>
+          </details>
+        </article>
 
         <!-- 04. 快捷体检与维护 -->
         <article class="card">
@@ -964,6 +1064,7 @@
                     <span class="field-label">B 站视频发到 QQ 策略</span>
                     <select id="wiz-mode-bili-qq" class="select">
                       <option value="smart_video_miniapp_link">智能三级：短视频直发 → 小程序卡片 → 链接（推荐）</option>
+                      <option value="smart_miniapp_video_link">小程序卡片优先：小程序卡片 → 短 MP4 → 链接</option>
                       <option value="smart_video_or_link">短视频直发或纯净链接（跳过小程序卡片）</option>
                       <option value="link_only">始终发纯净链接 + 角色消息</option>
                       <option value="off">关闭 B 站自动发 QQ</option>
@@ -1466,7 +1567,10 @@
           <div id="ci-run-result" hidden></div>
 
           <div>
-            <div class="panel-sub" style="font-weight: 650; color: var(--ink-strong); margin-bottom: 8px;">最近评论区互动记录</div>
+            <div class="ci-history-head">
+              <div class="panel-sub ci-history-title">最近评论区互动记录</div>
+              <button id="btn-ci-recheck-all" type="button" class="btn btn-ghost btn-xs">批量复核可见性</button>
+            </div>
             <div id="ci-history-list" class="ci-history-list">
               <div class="empty-state">正在读取评论区互动记录…</div>
             </div>
@@ -1845,6 +1949,7 @@
                     <span class="hint-line hint-role"><em>作用</em>刷视频或回评论前，判断她此刻是否正在睡觉、上课或忙碌</span>
                     <span class="hint-line hint-def"><em>默认</em>留空最省心，自动借用陪伴插件的轻量模型</span>
                   </small>
+                  <small id="rg-judge-decision-note" class="field-hint decision-override-note" hidden></small>
                 </label>
 
                 <label class="field llm-slot-card">
@@ -1862,6 +1967,33 @@
                   </select>
                   <small id="embedding-availability-hint" class="field-hint">正在检测 AstrBot 已配置的文本向量模型…</small>
                 </label>
+              </div>
+
+              <div class="field llm-slot-card decision-slot-card" id="decision-model-slot-card">
+                <div class="decision-slot-head">
+                  <label for="cfg-decision-provider" class="field-label">智能决策加速模型（0 输出 Token · 可选）</label>
+                  <span id="decision-provider-status-pill" class="mini-badge">检测中…</span>
+                </div>
+                <select id="cfg-decision-provider" class="select" data-cfg="decision.provider_id">
+                  <option value="">自动跟随 AstrBot 默认决策模型（推荐，未配置自动回退）</option>
+                  <option value="__off__">不启用决策模型（沿用原有模型与规则）</option>
+                </select>
+                <div class="decision-scenes-wrap" id="cfg-decision-scenes-wrap">
+                  <span class="decision-scenes-label">启用加速场景（勾选即生效；未勾选或决策模型不可用时自动回退原有模型与规则）：</span>
+                  <div class="check-group decision-scenes-group" id="cfg-decision-scenes">
+                    <label class="check-chip"><input type="checkbox" value="role_gate" data-decision-scene="role_gate" checked><span>作息与互动状态门禁</span></label>
+                    <label class="check-chip"><input type="checkbox" value="candidate_triage" data-decision-scene="candidate_triage" checked><span id="decision-scene-triage-label">刷片候选批排与封面预审</span></label>
+                    <label class="check-chip"><input type="checkbox" value="taste_and_gate" data-decision-scene="taste_and_gate" checked><span>看后喜好校准与广告/记忆门禁</span></label>
+                    <label class="check-chip"><input type="checkbox" value="comment_gate" data-decision-scene="comment_gate" checked><span>评论 @ 前置分流与联网判断</span></label>
+                    <label class="check-chip"><input type="checkbox" value="memory_recall" data-decision-scene="memory_recall" checked><span>私聊看片记忆按需召回</span></label>
+                    <label class="check-chip"><input type="checkbox" value="digest_refresh" data-decision-scene="digest_refresh" checked><span>低质历史摘要刷新选优</span></label>
+                  </div>
+                </div>
+                <small id="decision-availability-hint" class="field-hint">正在检测 AstrBot 已配置的决策模型提供商…</small>
+                <small class="field-hint">
+                  <span class="hint-line hint-role"><em>作用</em>用 0 输出 Token 极速完成门禁、挑片、打分与评论分流等封闭判断，降低延迟并消除格式错误</span>
+                  <span class="hint-line hint-def"><em>默认</em>自动跟随 AstrBot 默认决策模型；未配置或选择不启用时完全沿用原有对话/视觉模型与规则</span>
+                </small>
               </div>
             </article>
 
@@ -1888,6 +2020,7 @@
                     <span class="hint-line hint-role"><em>作用</em>结合角色人格判断「超爱 / 喜欢 / 一般 / 不感冒」与喜欢理由</span>
                     <span class="hint-line hint-def"><em>默认</em>随视频大脑一次完成（零额外调用）；想更贴合日常性格可选二次精评</span>
                   </small>
+                  <small id="taste-decision-note" class="field-hint decision-override-note" hidden></small>
                 </label>
 
                 <label class="field llm-slot-card">
@@ -1900,6 +2033,7 @@
                     <span class="hint-line hint-role"><em>作用</em>后台刷视频前从一批候选标题里挑出最合她胃口的那条</span>
                     <span class="hint-line hint-def"><em>默认</em>仅靠规则与分区初筛零开销；选一款轻量模型即可明显提升品味</span>
                   </small>
+                  <small id="pick-decision-note" class="field-hint decision-override-note" hidden></small>
                 </label>
 
                 <label class="field llm-slot-card">
@@ -2251,6 +2385,41 @@
                   </span>
                   <span class="switch"><input type="checkbox" data-cfg="companion.prefer_private_companion"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
+              </div>
+
+              <div class="field companion-targets-field" id="cfg-companion-targets-box">
+                <div class="companion-targets-head">
+                  <div>
+                    <div class="platform-name-row">
+                      <span class="field-label">分享对象（陪伴私聊目标）</span>
+                      <span id="cfg-companion-targets-mode-pill" class="status-pill pill-success">自动发现（仅已授权）</span>
+                    </div>
+                    <small class="field-hint">直接勾选希望接收主动视频分享的陪伴私聊会话；留空默认启用「自动发现」，仅向已授权主动联系的对象发送，自动过滤未授权会话。</small>
+                  </div>
+                  <button id="btn-refresh-companion-targets" type="button" class="btn btn-secondary btn-xs">刷新对象</button>
+                </div>
+
+                <label class="companion-auto-mode-row is-active" id="cfg-companion-auto-row">
+                  <input type="checkbox" id="cfg-companion-targets-auto" checked>
+                  <span class="companion-auto-mode-copy">
+                    <strong>自动发现（仅已授权对象，推荐）</strong>
+                    <small class="muted-text text-xs">无需手填账号，自动投递给陪伴插件中已授权主动联系的私聊对象（CORE 核心主人优先）</small>
+                  </span>
+                </label>
+
+                <div id="cfg-companion-invalid-alert" class="companion-invalid-alert" hidden></div>
+
+                <div id="cfg-companion-targets-list" class="companion-targets-grid">
+                  <div class="muted-text text-xs">正在读取已配对的陪伴私聊对象…</div>
+                </div>
+
+                <div id="cfg-companion-effective-box" class="companion-effective-box">
+                  <span class="companion-effective-label">当前实际生效分享目标：</span>
+                  <span id="cfg-companion-effective-summary" class="companion-effective-text">正在计算生效分享目标…</span>
+                </div>
+              </div>
+
+              <div class="settings-grid">
                 <label class="toggle-row">
                   <span class="toggle-copy">
                     <strong>允许静默自刷（只看不打扰）</strong>
@@ -2538,15 +2707,53 @@
                 </label>
               </div>
 
-              <div class="grid-3 settings-fields-row">
+              <div class="grid-2 settings-fields-row">
                 <label class="field">
-                  <span class="field-label">单视频体积上限</span>
+                  <span class="field-label">单视频最大下载体积（本地下载上限）</span>
                   <div class="input-unit-wrap">
-                    <input type="number" class="input" min="-1" max="200" data-cfg="extract.max_video_bytes_mb" data-type="int">
+                    <input type="number" class="input" min="-1" max="500" data-cfg="extract.max_video_bytes_mb" data-type="int">
                     <span class="input-unit">MB</span>
                   </div>
-                  <small class="field-hint">默认 25 MB；填 -1 代表不限下载体积。</small>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>仅控制本地下载上限（用于抽帧、音轨提取与转码），不会把整个文件直接发给大模型；超限时优先尝试仅下载纯音轨兜底</span>
+                    <span class="hint-line hint-def"><em>默认</em>50 MB（推荐 50–200 MB 防止超长录播久等）；填 -1 代表不限下载体积</span>
+                  </small>
                 </label>
+                <label class="field">
+                  <span class="field-label">送模原生视频目标体积（2.0~14.0）</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="2" max="14" step="0.5" data-cfg="understanding.native_video_target_mb" data-type="float">
+                    <span class="input-unit">MB</span>
+                  </div>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>原生 MP4 直传前 FFmpeg 压缩的目标体积，仅影响发给大模型的请求体体积</span>
+                    <span class="hint-line hint-def"><em>默认</em>9.5 MB（Base64 编码后约 12.7 MB，稳妥落在 20 MB inline 安全线内）</span>
+                  </small>
+                </label>
+              </div>
+
+              <div class="media-cap-guide" role="note" aria-label="下载上限、送模目标与 QQ 分享上限分工说明">
+                <div class="media-cap-guide-head">
+                  <span class="media-cap-guide-badge">三层体积边界</span>
+                  <strong>下载上限 vs 送模目标 vs QQ 分享上限互不混用</strong>
+                </div>
+                <div class="settings-info-list media-cap-guide-grid">
+                  <div class="settings-info-item media-cap-guide-item">
+                    <span class="media-cap-tag is-download">① 本地下载上限</span>
+                    <small>仅限制本机拉流字节（抽帧、提音与转码），绝不整文件直发大模型；超限时自动改拉 B 站纯音轨 + 封面兜底。</small>
+                  </div>
+                  <div class="settings-info-item media-cap-guide-item">
+                    <span class="media-cap-tag is-model">② 送模原生目标</span>
+                    <small>仅限制原生 MP4 直传压缩目标（2.0–14.0 MB）；超过原生时长的长视频自动走关键帧 + 音轨/字幕。</small>
+                  </div>
+                  <div class="settings-info-item media-cap-guide-item">
+                    <span class="media-cap-tag is-qq">③ QQ 分享上限</span>
+                    <small>仅控制主动发 QQ 时直发 MP4 的体积门槛（默认 40 MB，在 B 站分享页调整）；超限自动改发小程序卡片或链接。</small>
+                  </div>
+                </div>
+              </div>
+
+              <div class="grid-2 settings-fields-row">
                 <label class="field">
                   <span class="field-label">单视频时长上限</span>
                   <div class="input-unit-wrap">
@@ -2810,6 +3017,7 @@
                   <span class="field-label">B 站视频发到 QQ 策略</span>
                   <select class="select" data-cfg="proactive.bilibili_qq_share_mode">
                     <option value="smart_video_miniapp_link">智能三级：短视频直发 → 小程序卡片 → 链接（推荐）</option>
+                    <option value="smart_miniapp_video_link">小程序卡片优先：小程序卡片 → 短 MP4 → 链接</option>
                     <option value="smart_video_or_link">短视频直发或纯净链接（跳过小程序卡片）</option>
                     <option value="link_only">始终发纯净链接 + 角色消息</option>
                     <option value="off">关闭 B 站自动发 QQ</option>
@@ -3166,6 +3374,51 @@
                 <button id="btn-settings-goto-skipped-ups" type="button" class="btn btn-ghost btn-sm">查看自动暂避创作者 →</button>
               </div>
 
+              <div class="settings-grid">
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>连续仅自己可见或遇验证码时自动切入只读并告警</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>连续触发阿瓦隆仅自己可见（state=17）或命中发评验证码（12015）时自动冻结 B 站写操作并去重提醒主人，看片与读取不受影响</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>仅记录风控状态，不会自动切入紧急只读</span>
+                    </small>
+                  </span>
+                  <span class="switch"><input id="cfg-bili-risk-auto-pause" type="checkbox" data-cfg="bilibili_risk.auto_pause_on_risk"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
+              </div>
+
+              <div class="grid-4 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">连续仅自己可见触发自动暂停次数</span>
+                  <div class="input-unit-wrap">
+                    <input id="cfg-bili-risk-shadow-threshold" type="number" class="input" min="1" max="10" data-cfg="bilibili_risk.shadow_hidden_pause_threshold" data-type="int">
+                    <span class="input-unit">次</span>
+                  </div>
+                  <small class="field-hint">默认 2 次（1~10），一旦恢复公开可见自动清零。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">B 站写操作每分钟全局上限</span>
+                  <div class="input-unit-wrap">
+                    <input id="cfg-bili-risk-write-min" type="number" class="input" min="1" max="30" data-cfg="bilibili_risk.write_max_per_minute" data-type="int">
+                    <span class="input-unit">次/分</span>
+                  </div>
+                  <small class="field-hint">默认 8 次/分，覆盖评论、主动 @ 与站内写动作。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">B 站写操作每日全局上限</span>
+                  <div class="input-unit-wrap">
+                    <input id="cfg-bili-risk-write-day" type="number" class="input" min="-1" max="500" data-cfg="bilibili_risk.write_max_per_day" data-type="int">
+                    <span class="input-unit">次/天</span>
+                  </div>
+                  <small class="field-hint">默认 60 次/天；填 -1 表示无上限。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">独立模式本地作息静默时段</span>
+                  <input id="cfg-bili-risk-quiet-hours" type="text" class="input" placeholder="例如 01:30-07:30，留空关闭" data-cfg="bilibili_risk.local_quiet_hours" autocomplete="off">
+                  <small class="field-hint">仅未连陪伴插件时生效，支持跨午夜如 23:30-07:00，留空关闭。</small>
+                </label>
+              </div>
+
               <div class="settings-info-list">
                 <div class="settings-info-item">
                   <strong>轻量直连协议（零浏览器占用）</strong>
@@ -3364,6 +3617,18 @@
                   </div>
                 </label>
               </div>
+
+              <div class="settings-fields-row">
+                <label class="field">
+                  <span class="field-label">接管本机已打开的浏览器（可选）</span>
+                  <input id="cfg-browser-cdp-url" type="text" class="input" data-cfg="browser.cdp_url" placeholder="http://127.0.0.1:9222" autocomplete="off">
+                  <small class="field-hint">
+                    <span class="hint-line hint-def"><em>留空（默认）：</em>使用插件独立内置浏览器。</span>
+                    <span class="hint-line hint-on"><em>填入本机调试地址后：</em>直接接管你手动开启调试端口的本机 Edge / Chrome（复用真实浏览器环境与抖音登录态），插件绝不关闭你的浏览器进程或原有标签页。</span>
+                    <span class="hint-line hint-role"><em>安全限制：</em>仅允许本机环回地址（<code>127.0.0.1</code> / <code>localhost</code> / <code>[::1]</code>）。示例启动命令：<code>msedge --remote-debugging-port=9222</code> 或 <code>chrome --remote-debugging-port=9222</code>。</span>
+                  </small>
+                </label>
+              </div>
             </article>
 
             <!-- 02. 抖音私信轮询节奏与进程维护 -->
@@ -3524,6 +3789,218 @@
           </div>
         </form>
       </section>
+
+      <!-- ==================== TAB 06: 用量统计 ==================== -->
+      <section id="panel-usage" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-usage" data-panel="usage" hidden>
+        <!-- 顶栏工具条与时间窗 -->
+        <article class="card usage-toolbar-card">
+          <div class="usage-toolbar-head">
+            <div class="section-title-wrap">
+              <span class="section-index">06</span>
+              <div>
+                <div class="platform-name-row">
+                  <h2>模型 Token 消耗统计</h2>
+                  <span id="usage-period-badge" class="status-pill pill-info">近 7 日</span>
+                  <span id="usage-tz-pill" class="mini-badge">本地时区</span>
+                </div>
+                <p class="panel-sub">汇总看视频理解、角色门禁、选片、评论互动、语音转写与语义检索的真实消耗，点击图表柱条或排行可直接下钻排查</p>
+              </div>
+            </div>
+            <div class="usage-toolbar-actions">
+              <button id="btn-usage-export-csv" type="button" class="btn btn-secondary btn-sm">导出 CSV</button>
+              <button id="btn-usage-refresh" type="button" class="btn btn-ghost btn-sm">刷新</button>
+            </div>
+          </div>
+
+          <div class="usage-controls-row">
+            <div id="usage-period-tabs" class="usage-seg-tabs" role="tablist" aria-label="统计时间窗口">
+              <button type="button" class="usage-seg-btn" data-usage-period="today" role="tab" aria-selected="false">今日</button>
+              <button type="button" class="usage-seg-btn is-active" data-usage-period="7d" role="tab" aria-selected="true">近 7 日</button>
+              <button type="button" class="usage-seg-btn" data-usage-period="30d" role="tab" aria-selected="false">近 30 日</button>
+              <button type="button" class="usage-seg-btn" data-usage-period="all" role="tab" aria-selected="false">全部</button>
+              <button type="button" class="usage-seg-btn" data-usage-period="date" role="tab" aria-selected="false">按日期</button>
+            </div>
+
+            <div id="usage-date-wrap" class="usage-date-wrap" hidden>
+              <label for="usage-date-picker" class="muted-text text-xs">指定日期</label>
+              <input id="usage-date-picker" type="date" class="input input-sm usage-date-input" aria-label="选择统计日期">
+            </div>
+
+            <span id="usage-updated-hint" class="muted-text text-xs usage-updated-hint">尚未加载</span>
+          </div>
+
+          <details id="usage-methodology-details" class="usage-methodology">
+            <summary>统计口径说明（实报优先 · 缓存独立分母 · 辅助调用分列）</summary>
+            <div class="usage-methodology-body">
+              <p><strong>已确认 Token：</strong>仅统计模型服务真实返回用量的调用，不把无回执的估算值混进实报数字；未返回回执的调用单独计入「未确认」。</p>
+              <p><strong>缓存命中率：</strong>以「实际返回缓存字段的调用输入」为独立分母，避免未提供缓存回执的模型稀释命中率；无缓存回执时诚实显示「暂无回执」。</p>
+              <p><strong>思考 Token 与辅助调用：</strong>推理模型的思考消耗既已计入输出总量，也会单独拆出展示；决策模型、语音转写与语义向量检索记为「辅助调用（非 Token 计费）」，只记次数与耗时、不虚增 Token。</p>
+            </div>
+          </details>
+
+          <div id="usage-drill-bar" class="usage-drill-bar" hidden>
+            <span class="usage-drill-label">当前钻取：</span>
+            <div id="usage-drill-chips" class="usage-drill-chips"></div>
+            <button id="btn-usage-clear-drill" type="button" class="btn btn-ghost btn-xs">清除钻取</button>
+          </div>
+        </article>
+
+        <!-- 加载提示条 -->
+        <div id="usage-loading-box" class="loading-box" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <div>
+            <strong>正在汇总模型消耗数据…</strong>
+            <p class="muted-text text-sm">正在读取本地统计记录并生成趋势与构成图表</p>
+          </div>
+        </div>
+
+        <!-- Hero 概览区 + 今日预算 + 核心 KPI -->
+        <div class="usage-hero-grid">
+          <article id="usage-hero-card" class="card usage-hero-card">
+            <div class="usage-hero-top">
+              <div>
+                <div class="usage-eyebrow">模型已确认 Token 消耗</div>
+                <div class="usage-hero-num-row">
+                  <span id="usage-hero-total" class="usage-hero-number tabular">0</span>
+                  <span id="usage-hero-delta" class="usage-delta-badge is-flat" hidden>较上周期持平</span>
+                </div>
+              </div>
+              <div id="usage-hero-pills" class="usage-hero-pills">
+                <span class="mini-badge">共 0 次调用</span>
+              </div>
+            </div>
+
+            <!-- 比例色带（缓存命中 / 其余输入 / 常规输出 / 思考） -->
+            <div class="usage-split-section">
+              <div class="usage-split-head">
+                <span class="muted-text text-xs">消耗构成色带</span>
+                <span id="usage-split-caption" class="muted-text text-xs tabular">暂无已确认消耗</span>
+              </div>
+              <div id="usage-split-ribbon" class="usage-split-ribbon" aria-label="Token 构成比例"></div>
+              <div id="usage-split-legend" class="usage-split-legend">
+                <span class="usage-leg-item"><i class="usage-dot is-cache"></i>缓存命中 <strong id="usage-leg-cache" class="tabular">0</strong></span>
+                <span class="usage-leg-item"><i class="usage-dot is-input"></i>其余输入 <strong id="usage-leg-input" class="tabular">0</strong></span>
+                <span class="usage-leg-item"><i class="usage-dot is-output"></i>常规输出 <strong id="usage-leg-output" class="tabular">0</strong></span>
+                <span class="usage-leg-item"><i class="usage-dot is-reason"></i>思考 Token <strong id="usage-leg-reason" class="tabular">0</strong></span>
+              </div>
+            </div>
+
+            <!-- 今日预算水位条 -->
+            <div id="usage-budget-wrap" class="usage-budget-wrap">
+              <div class="usage-budget-head">
+                <span class="usage-budget-title">今日 Token 预算水位</span>
+                <span id="usage-budget-text" class="muted-text text-xs tabular">今日已用 0 · 未设上限</span>
+              </div>
+              <div class="usage-budget-track">
+                <div id="usage-budget-bar" class="usage-budget-bar" style="width: 0%"></div>
+                <span id="usage-budget-soft-mark" class="usage-budget-soft-mark" hidden title="软上限位置"></span>
+              </div>
+            </div>
+          </article>
+
+          <div class="usage-kpi-stack">
+            <div class="usage-kpi-grid">
+              <article class="card usage-kpi-card">
+                <span class="kpi-label">输入与缓存命中</span>
+                <span id="usage-kpi-input" class="usage-kpi-value tabular">0</span>
+                <span id="usage-kpi-cache" class="kpi-sub">缓存命中率：暂无回执</span>
+              </article>
+              <article class="card usage-kpi-card">
+                <span class="kpi-label">输出与思考消耗</span>
+                <span id="usage-kpi-output" class="usage-kpi-value tabular">0</span>
+                <span id="usage-kpi-reasoning" class="kpi-sub">含思考 Token：0</span>
+              </article>
+              <article class="card usage-kpi-card">
+                <span class="kpi-label">调用成功率与确认率</span>
+                <span id="usage-kpi-success" class="usage-kpi-value tabular">—</span>
+                <span id="usage-kpi-confirmed" class="kpi-sub">回执确认率：—</span>
+              </article>
+              <article class="card usage-kpi-card">
+                <span class="kpi-label">单次均值与平均耗时</span>
+                <span id="usage-kpi-avg-tokens" class="usage-kpi-value tabular">—</span>
+                <span id="usage-kpi-latency" class="kpi-sub">平均耗时：—</span>
+              </article>
+            </div>
+
+            <details id="usage-more-metrics" class="card usage-more-metrics">
+              <summary>展开更多用量指标与周期对比</summary>
+              <div id="usage-more-grid" class="usage-more-grid"></div>
+            </details>
+          </div>
+        </div>
+
+        <!-- 双栏可视化图表（纯内联 SVG + CSS 变量） -->
+        <div class="usage-charts-grid">
+          <article id="usage-trend-card" class="card usage-chart-card">
+            <div class="usage-chart-head">
+              <div>
+                <h3>消耗趋势</h3>
+                <p id="usage-trend-sub" class="panel-sub">堆叠柱展示输入 / 缓存 / 输出构成，折线标示总量走势，点击柱条可按日下钻</p>
+              </div>
+              <div id="usage-trend-mode-tabs" class="usage-mini-tabs" role="tablist" aria-label="趋势维度切换">
+                <button type="button" class="usage-mini-tab is-active" data-usage-trend="daily" role="tab" aria-selected="true">按日趋势</button>
+                <button type="button" class="usage-mini-tab" data-usage-trend="hourly" role="tab" aria-selected="false">按时分布</button>
+              </div>
+            </div>
+            <div class="usage-chart-legend">
+              <span class="usage-leg-item"><i class="usage-dot is-cache"></i>缓存输入</span>
+              <span class="usage-leg-item"><i class="usage-dot is-input"></i>其余输入</span>
+              <span class="usage-leg-item"><i class="usage-dot is-output"></i>输出</span>
+              <span id="usage-trend-line-leg" class="usage-leg-item"><i class="usage-line-swatch"></i>总量折线</span>
+            </div>
+            <div id="usage-trend-chart" class="usage-trend-stage"></div>
+          </article>
+
+          <article id="usage-comp-card" class="card usage-chart-card">
+            <div class="usage-chart-head">
+              <div>
+                <h3>消耗构成排行</h3>
+                <p id="usage-comp-sub" class="panel-sub">Top 8 占比分布，点击排行行过滤明细</p>
+              </div>
+              <div id="usage-comp-mode-tabs" class="usage-mini-tabs" role="tablist" aria-label="构成维度切换">
+                <button type="button" class="usage-mini-tab is-active" data-usage-comp="scene" role="tab" aria-selected="true">按功能场景</button>
+                <button type="button" class="usage-mini-tab" data-usage-comp="model" role="tab" aria-selected="false">按模型渠道</button>
+              </div>
+            </div>
+            <div id="usage-comp-chart" class="usage-comp-stage"></div>
+          </article>
+        </div>
+
+        <!-- 底部明细区（4 联子 Tab） -->
+        <article class="card usage-details-card">
+          <div class="usage-details-head">
+            <div id="usage-detail-tabs" class="usage-seg-tabs" role="tablist" aria-label="明细视图切换">
+              <button type="button" class="usage-seg-btn is-active" data-usage-detail="recent" role="tab" aria-selected="true">最近调用</button>
+              <button type="button" class="usage-seg-btn" data-usage-detail="scene" role="tab" aria-selected="false">场景明细</button>
+              <button type="button" class="usage-seg-btn" data-usage-detail="model" role="tab" aria-selected="false">模型明细</button>
+              <button type="button" class="usage-seg-btn" data-usage-detail="daily" role="tab" aria-selected="false">每日明细</button>
+            </div>
+            <span id="usage-detail-count" class="muted-text text-xs tabular">共 0 条记录</span>
+          </div>
+
+          <div id="usage-recent-filters" class="usage-recent-filters">
+            <input id="usage-search-input" type="search" class="input input-sm usage-search-input" placeholder="搜索场景、模型、视频或状态…" aria-label="搜索调用记录">
+            <select id="usage-filter-scene" class="select input-sm" aria-label="按功能场景筛选">
+              <option value="">全部功能场景</option>
+            </select>
+            <select id="usage-filter-model" class="select input-sm" aria-label="按模型渠道筛选">
+              <option value="">全部模型渠道</option>
+            </select>
+            <select id="usage-filter-status" class="select input-sm" aria-label="按状态筛选">
+              <option value="all">全部状态</option>
+              <option value="ok">仅成功</option>
+              <option value="error">仅失败</option>
+              <option value="unconfirmed">用量未确认</option>
+              <option value="low_cache">低缓存命中</option>
+            </select>
+          </div>
+
+          <div id="usage-detail-recent" class="usage-detail-pane"></div>
+          <div id="usage-detail-scene" class="usage-detail-pane" hidden></div>
+          <div id="usage-detail-model" class="usage-detail-pane" hidden></div>
+          <div id="usage-detail-daily" class="usage-detail-pane" hidden></div>
+        </article>
+      </section>
     </main>
 
     <!-- ==================== 扫码登录弹窗 ==================== -->
@@ -3548,6 +4025,18 @@
           </div>
 
           <p id="qr-guide-text" class="qr-guide-text">默认推荐：复制登录链接到手机浏览器打开即可确认登录（支持远程服务器与单手机）</p>
+
+          <div id="qr-headless-notice" class="qr-env-banner is-headless" hidden>
+            <strong>无头 / 服务器环境提示：</strong>当前环境无法弹出交互窗口完成抖音官方图形验证，已默认切至「凭证 / 文件导入」。你也可以在桌面端使用本机浏览器接管，或点击上方页签手动尝试。
+          </div>
+
+          <div id="qr-manual-verify-card" class="qr-manual-verify-card" hidden>
+            <div class="qr-manual-verify-head">
+              <span class="spinner" aria-hidden="true"></span>
+              <strong id="qr-manual-verify-title">请在弹出的本机抖音浏览器窗口手动完成官方安全验证</strong>
+            </div>
+            <p id="qr-manual-verify-desc" class="qr-manual-verify-steps">① 切到桌面弹出的浏览器窗口，按官方提示亲自完成图形验证并扫码登录；② 完成后无需刷新或重开，本弹窗正在持续检测并会自动同步登录状态（绝不自动绕过验证码）。</p>
+          </div>
 
           <div id="qr-link-loading" class="qr-link-loading" hidden>
             <span class="spinner" aria-hidden="true"></span>
@@ -3600,6 +4089,9 @@
             <summary id="qr-import-summary">不想扫码？凭证 / 文件一键导入（cURL / .txt / .json）</summary>
             <div class="accordion-body">
               <p id="qr-import-guide" class="muted-text text-xs">支持直接拖入浏览器凭证文件（.txt / .json）、粘贴 F12 复制为 cURL，或粘贴网页登录凭证，导入前会自动在线验活。</p>
+              <div id="qr-import-httponly-tip" class="qr-import-tip">
+                <strong>导入小贴士：</strong>请在本机桌面浏览器登录网页版后，按 F12 打开「网络（Network）」面板，右键任意已登录请求选择「复制为 cURL」粘贴到下方，或拖入浏览器扩展导出的完整凭证文件（.txt / .json）。<strong>切勿</strong>在浏览器控制台运行脚本读取页面键值——核心登录字段受浏览器 HttpOnly 保护，控制台读不到完整会话。
+              </div>
               <div id="qr-import-dropzone" class="qr-import-dropzone">
                 <input id="qr-import-file" type="file" accept=".txt,.json,.curl,text/plain,application/json" hidden>
                 <button id="btn-qr-pick-file" type="button" class="btn btn-secondary btn-xs">选择凭证文件（.txt / .json）</button>

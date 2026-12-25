@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import math
+import random
 import re
 import time
 import urllib.parse
@@ -106,6 +107,22 @@ def _parse_content_range(header_val: str | None) -> tuple[int, int, int] | None:
     if total <= 0 or start < 0 or end < start or end >= total:
         return None
     return start, end, total
+
+
+def _cdn_stream_identity(url: str) -> tuple[str, str]:
+    """Return a stream identity key `(path, quality_hint)` that groups CDN mirrors of the same file."""
+    parsed = urllib.parse.urlsplit(url)
+    path = (parsed.path or "").strip()
+    if not path or path == "/":
+        return (url, "")
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    qn_hint = ""
+    for key in ("qn", "quality", "br", "bitrate"):
+        vals = qs.get(key)
+        if vals:
+            qn_hint = f"{key}={vals[0]}"
+            break
+    return (path, qn_hint)
 
 
 class _RangeFallbackSingleConnError(Exception):
@@ -414,6 +431,10 @@ class EndpointRiskGate:
         else:
             self._states.pop(self._norm_group(group), None)
 
+    def clear_all(self) -> None:
+        """Clear all endpoint group cooldowns and strike counters."""
+        self.reset()
+
     def status(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for key, st in self._states.items():
@@ -425,6 +446,10 @@ class EndpointRiskGate:
                 "last_cooldown_s": st.last_cooldown_s,
             }
         return out
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        """Return structured per-group cooldown snapshot for Dashboard/RiskHub."""
+        return self.status()
 
 
 def _extract_topical_2grams(text: str) -> set[str]:
@@ -955,6 +980,7 @@ class BilibiliHttpClient:
         wbi_signer: WbiSigner | None = None,
         http_client: httpx.AsyncClient | None = None,
         risk_gate: EndpointRiskGate | None = None,
+        risk_hub: Any | None = None,
     ) -> None:
         self.auth = auth
         self.config = config or WatchConfig()
@@ -964,6 +990,7 @@ class BilibiliHttpClient:
         self._cdn_client: httpx.AsyncClient | None = None
         self._owns_cdn_transport: bool = False
         self.risk_gate = risk_gate or EndpointRiskGate()
+        self.risk_hub = risk_hub
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -1067,6 +1094,68 @@ class BilibiliHttpClient:
         req.extensions["timeout"] = httpx.Timeout(timeout_s).as_dict()
         return req
 
+    def _record_hub_request(self, method: str, url: str) -> None:
+        hub = getattr(self, "risk_hub", None)
+        rec_fn = getattr(hub, "record_request", None) if hub is not None else None
+        if callable(rec_fn):
+            try:
+                rec_fn(method, url)
+            except Exception:
+                pass
+
+    def _capture_auth_cookies(self, resp: httpx.Response | None) -> None:
+        cap_fn = getattr(self.auth, "capture_response_cookies", None)
+        if callable(cap_fn):
+            try:
+                cap_fn(resp)
+            except Exception:
+                pass
+
+    async def _report_hub_risk(
+        self,
+        source: str,
+        code: int,
+        *,
+        detail: str = "",
+        channel: str = "",
+        is_write: bool = False,
+    ) -> None:
+        hub = getattr(self, "risk_hub", None)
+        rep_fn = getattr(hub, "record_risk_event", None) if hub is not None else None
+        if callable(rep_fn):
+            try:
+                await rep_fn(
+                    source,
+                    code,
+                    detail=detail,
+                    channel=channel,
+                    is_write=is_write,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    def _report_hub_healthy(self) -> None:
+        hub = getattr(self, "risk_hub", None)
+        ok_fn = getattr(hub, "record_healthy_call", None) if hub is not None else None
+        if callable(ok_fn):
+            try:
+                ok_fn()
+            except Exception:
+                pass
+
+    async def _maybe_read_jitter(self, client: httpx.AsyncClient) -> None:
+        """Apply subtle 0.12~0.32s read micro-jitter in production (auto-skipped for injected/mock transports)."""
+        if not self._owns_client:
+            return
+        if not isinstance(client, httpx.AsyncClient):
+            return
+        transport = getattr(client, "_transport", None)
+        if isinstance(transport, httpx.MockTransport):
+            return
+        await asyncio.sleep(random.uniform(0.12, 0.32))
+
     async def _api_get(
         self,
         url: str,
@@ -1084,6 +1173,14 @@ class BilibiliHttpClient:
             raise RateLimitError(
                 f"Bilibili endpoint group '{group}' in risk cooldown ({rem_cd:.1f}s remaining)"
             )
+        if group in ("rcmd", "search", "space", "following") and self.risk_hub is not None:
+            cd_fn = getattr(self.risk_hub, "is_cooling_down", None)
+            if callable(cd_fn):
+                cooling, acct_rem, acct_reason = cd_fn(f"http_{group}")
+                if cooling:
+                    raise RateLimitError(
+                        f"Bilibili account risk bus cooling down for '{group}' ({acct_rem:.1f}s remaining: {acct_reason})"
+                    )
 
         client = self._get_client()
         await self.auth.ensure_buvid()
@@ -1106,6 +1203,8 @@ class BilibiliHttpClient:
                     timeout_s=self.config.http_timeout_s,
                 )
 
+            await self._maybe_read_jitter(client)
+            self._record_hub_request("GET", url)
             try:
                 resp = await client.get(
                     url,
@@ -1121,6 +1220,8 @@ class BilibiliHttpClient:
                     continue
                 raise last_err from exc
 
+            self._capture_auth_cookies(resp)
+
             if resp.status_code == 412:
                 self.wbi_signer.invalidate()
                 if attempt == 0:
@@ -1130,6 +1231,9 @@ class BilibiliHttpClient:
                         pass
                     continue
                 cd = self.risk_gate.record_risk_hit(group)
+                await self._report_hub_risk(
+                    f"bili_http:{group}", 412, detail="http_412", channel=f"http_{group}"
+                )
                 raise RateLimitError(
                     f"Bilibili HTTP 412 risk control on {url} (group={group}, cooldown={cd:.0f}s)"
                 )
@@ -1163,20 +1267,30 @@ class BilibiliHttpClient:
                         pass
                     continue
                 cd = self.risk_gate.record_risk_hit(group)
+                await self._report_hub_risk(
+                    f"bili_http:{group}", -352, detail=message, channel=f"http_{group}"
+                )
                 raise RateLimitError(
                     f"Bilibili WBI risk control (-352) on {url} (group={group}, cooldown={cd:.0f}s): {message}"
                 )
-            if code == -412:
+            if code in (-412, -509):
                 cd = self.risk_gate.record_risk_hit(group)
+                await self._report_hub_risk(
+                    f"bili_http:{group}", code, detail=message, channel=f"http_{group}"
+                )
                 raise RateLimitError(
-                    f"Bilibili risk control (-412) on {url} (group={group}, cooldown={cd:.0f}s): {message}"
+                    f"Bilibili risk control ({code}) on {url} (group={group}, cooldown={cd:.0f}s): {message}"
                 )
             if code == -101 and raise_on_auth_expired:
+                await self._report_hub_risk(
+                    f"bili_http:{group}", -101, detail=message, channel=f"http_{group}"
+                )
                 raise AuthExpiredError(f"Bilibili auth expired (-101): {message}")
             if code in (-404, 62002, 62004, 62012):
                 raise NotFoundError(f"Bilibili video unavailable (code={code}): {message}")
 
             self.risk_gate.record_success(group)
+            self._report_hub_healthy()
             return dict(payload)
 
         if last_err is not None:
@@ -1193,6 +1307,21 @@ class BilibiliHttpClient:
         referer: str | None = None,
     ) -> dict[str, Any]:
         group = risk_group or classify_endpoint_group(url)
+        if self.risk_hub is not None:
+            ro_fn = getattr(self.risk_hub, "is_emergency_read_only", None)
+            if callable(ro_fn):
+                ro_on, ro_reason = ro_fn()
+                if ro_on:
+                    raise RateLimitError(
+                        f"Bilibili emergency read-only mode blocked POST {group}: {ro_reason}"
+                    )
+            cd_fn = getattr(self.risk_hub, "is_cooling_down", None)
+            if callable(cd_fn):
+                cooling, acct_rem, acct_reason = cd_fn(f"http_{group}")
+                if cooling:
+                    raise RateLimitError(
+                        f"Bilibili account risk bus cooling down for POST '{group}' ({acct_rem:.1f}s remaining: {acct_reason})"
+                    )
         rem_cd = self.risk_gate.remaining_cooldown(group)
         if rem_cd > 0.0:
             raise RateLimitError(
@@ -1204,6 +1333,7 @@ class BilibiliHttpClient:
         cookies = self.auth.get_cookies_dict(include_auth=include_auth)
         headers = self._build_api_headers(cookies=cookies, referer=referer)
 
+        self._record_hub_request("POST", url)
         try:
             resp = await client.post(
                 url,
@@ -1216,8 +1346,13 @@ class BilibiliHttpClient:
                 f"Bilibili HTTP POST failed ({url}): {_format_error_detail(exc)}"
             ) from exc
 
+        self._capture_auth_cookies(resp)
+
         if resp.status_code == 412:
             cd = self.risk_gate.record_risk_hit(group)
+            await self._report_hub_risk(
+                f"bili_http:{group}", 412, detail="http_412", channel=f"http_{group}", is_write=True
+            )
             raise RateLimitError(
                 f"Bilibili HTTP 412 risk control on {url} (group={group}, cooldown={cd:.0f}s)"
             )
@@ -1232,13 +1367,22 @@ class BilibiliHttpClient:
             raise BilibiliTransportError(f"Bilibili returned non-object JSON on {url}")
 
         code = int(payload.get("code", 0) or 0)
-        if code in (-352, -412):
+        msg = str(payload.get("message") or payload.get("msg") or "")
+        if code in (-352, -412, -509):
             cd = self.risk_gate.record_risk_hit(group)
+            await self._report_hub_risk(
+                f"bili_http:{group}", code, detail=msg, channel=f"http_{group}", is_write=True
+            )
             raise RateLimitError(
                 f"Bilibili risk control ({code}) on {url} (group={group}, cooldown={cd:.0f}s)"
             )
+        if code in (-101, -111):
+            await self._report_hub_risk(
+                f"bili_http:{group}", code, detail=msg, channel=f"http_{group}", is_write=True
+            )
 
         self.risk_gate.record_success(group)
+        self._report_hub_healthy()
         return dict(payload)
 
     # ------------------------------------------------------------------
@@ -1284,6 +1428,8 @@ class BilibiliHttpClient:
                 f"Bilibili short link did not redirect to a video/opus: {final_url}"
             )
         resolved.source = ref.source
+        if ref.page_num > 1 and resolved.page_num <= 1:
+            resolved.page_num = ref.page_num
         if ref.title_hint and not resolved.title_hint:
             resolved.title_hint = ref.title_hint
         return resolved
@@ -1568,7 +1714,15 @@ class BilibiliHttpClient:
 
         qn_order = get_bilibili_qn_order(getattr(self.config, "bilibili_preferred_qn", 32))
         pref_qn = qn_order[0]
+        budget_bytes = int(getattr(self.config, "max_download_bytes", 0) or 0)
+        found_within_budget = False
+        oversized_min_qn: int | None = None
+        oversized_est = 0
+        oversized_codec = ""
+
         for qn in qn_order:
+            if oversized_min_qn is not None and qn >= oversized_min_qn:
+                continue
             try:
                 payload = await self._api_get(
                     BILI_PLAYURL_WBI_URL,
@@ -1585,14 +1739,25 @@ class BilibiliHttpClient:
                     continue
                 data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
                 urls, durl_size, durl_codec = _collect_durl_info(data.get("durl"))
-                if urls:
-                    if qn <= 32:
-                        lowbr_urls.extend(u for u in urls if u not in lowbr_urls)
-                    else:
-                        video_urls.extend(u for u in urls if u not in video_urls)
-                    estimated_bytes = durl_size
-                    video_codec = durl_codec or "avc"
-                    break
+                if not urls:
+                    continue
+                if budget_bytes > 0 and durl_size > budget_bytes:
+                    video_urls.extend(u for u in urls if u not in video_urls)
+                    oversized_min_qn = (
+                        qn if oversized_min_qn is None else min(oversized_min_qn, qn)
+                    )
+                    if oversized_est <= 0 or durl_size < oversized_est:
+                        oversized_est = durl_size
+                        oversized_codec = durl_codec or "avc"
+                    continue
+                if oversized_min_qn is not None or qn <= 32:
+                    lowbr_urls = [*(u for u in urls if u not in lowbr_urls), *lowbr_urls]
+                else:
+                    video_urls.extend(u for u in urls if u not in video_urls)
+                estimated_bytes = durl_size
+                video_codec = durl_codec or "avc"
+                found_within_budget = True
+                break
             except Exception as exc:
                 logger.debug(
                     "Bilibili playurl qn=%s failed for %s: %s",
@@ -1601,14 +1766,15 @@ class BilibiliHttpClient:
                     _format_error_detail(exc),
                 )
 
-        if not lowbr_urls and not video_urls:
+        if not found_within_budget:
+            dash_qn = 16 if oversized_min_qn is not None else pref_qn
             try:
                 payload = await self._api_get(
                     BILI_PLAYURL_WBI_URL,
                     params={
                         "bvid": bvid,
                         "cid": cid,
-                        "qn": pref_qn,
+                        "qn": dash_qn,
                         "fnval": 16,
                     },
                     signed=True,
@@ -1618,18 +1784,30 @@ class BilibiliHttpClient:
                     dash = data.get("dash")
                     if isinstance(dash, Mapping):
                         v_urls, a_urls, dash_est, dash_codec = _pick_compact_dash_tracks_with_meta(
-                            dash, duration_s=duration_s, preferred_qn=pref_qn
+                            dash, duration_s=duration_s, preferred_qn=dash_qn
                         )
-                        lowbr_urls.extend(v_urls)
-                        dash_audio_urls.extend(a_urls)
-                        estimated_bytes = dash_est
-                        video_codec = dash_codec
+                        prefer_dash = bool(v_urls) and (
+                            not video_urls
+                            or budget_bytes <= 0
+                            or dash_est <= 0
+                            or dash_est <= budget_bytes
+                            or (oversized_est > 0 and dash_est < oversized_est)
+                        )
+                        if prefer_dash:
+                            lowbr_urls = list(v_urls)
+                            video_urls = []
+                            dash_audio_urls = list(a_urls)
+                            estimated_bytes = dash_est
+                            video_codec = dash_codec
             except Exception as exc:
                 logger.debug(
                     "Bilibili DASH playurl fallback failed for %s: %s",
                     bvid,
                     _format_error_detail(exc),
                 )
+            if not lowbr_urls and video_urls and estimated_bytes <= 0:
+                estimated_bytes = oversized_est
+                video_codec = oversized_codec
 
         return lowbr_urls, video_urls, dash_audio_urls, estimated_bytes, video_codec
 
@@ -1641,6 +1819,61 @@ class BilibiliHttpClient:
             bvid, cid
         )
         return lowbr_urls, video_urls, dash_audio_urls
+
+    async def _fetch_dash_audio_tracks(
+        self, bvid: str, cid: int, *, duration_s: float = 0.0
+    ) -> tuple[list[str], int]:
+        """Fetch smallest-first Bilibili DASH audio track URLs and estimated byte size."""
+        if not bvid or cid <= 0:
+            return [], 0
+        try:
+            payload = await self._api_get(
+                BILI_PLAYURL_WBI_URL,
+                params={
+                    "bvid": bvid,
+                    "cid": cid,
+                    "qn": 16,
+                    "fnval": 16,
+                },
+                signed=True,
+            )
+            if int(payload.get("code", -1)) != 0:
+                return [], 0
+            data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
+            dash = data.get("dash")
+            if not isinstance(dash, Mapping):
+                return [], 0
+            audios = [a for a in (dash.get("audio") or []) if isinstance(a, Mapping)]
+            if not audios:
+                return [], 0
+            audios.sort(key=lambda a: int(a.get("bandwidth") or 0))
+            audio_urls: list[str] = []
+            for track in audios[:2]:
+                for cand in (
+                    track.get("baseUrl"),
+                    track.get("base_url"),
+                    *(track.get("backupUrl") or ()),
+                    *(track.get("backup_url") or ()),
+                ):
+                    if isinstance(cand, str):
+                        u = normalize_bili_url(cand)
+                        if u.startswith("https://") and u not in audio_urls:
+                            audio_urls.append(u)
+            eff_dur = float(dash.get("duration") or duration_s or 0.0)
+            min_bw = int(audios[0].get("bandwidth") or 0)
+            est_bytes = (
+                int((min_bw * eff_dur / 8.0) * 1.05)
+                if (eff_dur > 0 and min_bw > 0)
+                else 0
+            )
+            return audio_urls, est_bytes
+        except Exception as exc:
+            logger.debug(
+                "Bilibili DASH audio-only playurl fetch failed for %s: %s",
+                bvid,
+                _format_error_detail(exc),
+            )
+            return [], 0
 
     async def fetch_cover_url(self, bvid: str) -> str:
         """Lightweight metadata lookup returning only the normalized HTTPS cover URL for a BV video."""
@@ -1674,9 +1907,20 @@ class BilibiliHttpClient:
         if ref.media_hint == "opus":
             return await self._fetch_opus_media(ref)
 
+        raw_mid = str(ref.media_id or "").strip()
+        effective_page = max(1, int(getattr(ref, "page_num", 1) or 1))
+        page_suffix_m = re.search(r":p(\d+)$", raw_mid, re.IGNORECASE)
+        if page_suffix_m is not None:
+            raw_mid = raw_mid[: page_suffix_m.start()].strip()
+            if effective_page <= 1:
+                try:
+                    effective_page = max(1, int(page_suffix_m.group(1)))
+                except ValueError:
+                    effective_page = 1
+
         view_params: dict[str, Any] = {}
-        if ref.media_id and is_valid_bvid(ref.media_id):
-            view_params["bvid"] = ref.media_id
+        if raw_mid and is_valid_bvid(raw_mid):
+            view_params["bvid"] = raw_mid
         elif ref.aid > 0:
             view_params["aid"] = ref.aid
         else:
@@ -1692,13 +1936,13 @@ class BilibiliHttpClient:
         if not isinstance(data, Mapping):
             raise NotFoundError("Bilibili /view returned empty data")
 
-        bvid = str(data.get("bvid") or ref.media_id or "").strip()
+        bvid = str(data.get("bvid") or raw_mid or "").strip()
         aid = int(data.get("aid") or ref.aid or 0)
         if not bvid:
             raise NotFoundError("Bilibili /view missing bvid")
 
         pages = [p for p in (data.get("pages") or []) if isinstance(p, Mapping)]
-        page_num = max(1, ref.page_num)
+        page_num = effective_page
         cid = int(data.get("cid") or 0)
         duration_s = float(data.get("duration") or 0.0)
         part_title = ""
@@ -2149,8 +2393,13 @@ class BilibiliHttpClient:
             1, min(12, int(getattr(self.config, "download_concurrency", 4) or 4))
         )
         last_error: Exception | None = None
+        last_too_large: MediaTooLargeError | None = None
+        oversized_identities: set[tuple[str, str]] = set()
 
         for url in urls:
+            stream_id = _cdn_stream_identity(url)
+            if stream_id in oversized_identities:
+                continue
             try:
                 # Dedicated cookie-less CDN client prevents SESSDATA/bili_jct leaks even on 301/302 redirects.
                 if concurrency <= 1:
@@ -2171,13 +2420,16 @@ class BilibiliHttpClient:
                         concurrency=concurrency,
                     )
                 return dest_path, total
-            except MediaTooLargeError:
+            except MediaTooLargeError as exc:
                 dest_path.unlink(missing_ok=True)
-                raise
+                oversized_identities.add(stream_id)
+                last_too_large = exc
             except Exception as exc:
                 dest_path.unlink(missing_ok=True)
                 last_error = exc
 
+        if last_too_large is not None:
+            raise last_too_large
         raise MediaDownloadError(
             f"All Bilibili CDN download URLs failed: {_format_error_detail(last_error)}"
         ) from last_error
@@ -2305,6 +2557,49 @@ class BilibiliHttpClient:
         finally:
             vid_tmp.unlink(missing_ok=True)
             aud_tmp.unlink(missing_ok=True)
+
+    async def download_audio_only(
+        self,
+        media: VideoMedia,
+        dest_path: str | Path,
+        *,
+        max_bytes: int | None = None,
+        timeout_s: float | None = None,
+    ) -> Path:
+        """Download only the smallest Bilibili DASH audio track within `max_bytes`.
+
+        Used as an automatic fallback when even the lowest-bitrate full video stream
+        exceeds `max_download_bytes` (e.g. long concerts/podcasts whose 64kbps audio
+        still fits comfortably under the download cap).
+        """
+        raw_cap = int(
+            self.config.max_download_bytes if max_bytes is None else max_bytes
+        )
+        cap = -1 if raw_cap <= 0 else max(1_024, raw_cap)
+        dst = Path(dest_path)
+
+        audio_urls = [
+            u
+            for raw in (media.dash_audio_urls or ())
+            if (u := normalize_bili_url(str(raw))) and u.startswith("https://")
+        ]
+        if not audio_urls and media.bvid and media.cid > 0:
+            fetched_urls, _est_audio = await self._fetch_dash_audio_tracks(
+                media.bvid, media.cid, duration_s=media.duration_s
+            )
+            if fetched_urls:
+                audio_urls = fetched_urls
+                media.dash_audio_urls = list(fetched_urls)
+
+        if not audio_urls:
+            raise MediaDownloadError(
+                f"No Bilibili DASH audio tracks available for {media.media_id}"
+            )
+
+        saved_path, _ = await self._stream_cdn_file(
+            audio_urls, dst, max_bytes=cap, timeout_s=timeout_s
+        )
+        return saved_path
 
     async def _verify_h264_if_probeable(self, file_path: Path) -> None:
         """If ffprobe is available and reports a real non-H.264 video codec, reject cleanly."""

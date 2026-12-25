@@ -84,7 +84,7 @@ class _FakeContextV13:
 
 def _make_plugin(store: WatchStore, ctx: _FakeContextV13) -> Any:
     p = types.SimpleNamespace()
-    p.PLUGIN_VERSION = "1.4.0"
+    p.PLUGIN_VERSION = "1.5.4"
     p.context = ctx
     p.config = {
         "reactive": {"enable": True},
@@ -202,8 +202,8 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        # 1. Exact 42 routes registered
-        assert api.register() == 42
+        # 1. Exact 44 routes registered (43 upstream + 1 local room-access route)
+        assert api.register() == 44
 
         # Seed aged low-quality video (eligible for refresh & archive)
         now_holder["ts"] = 1_750_000_000.0 - 200 * 86_400
@@ -393,7 +393,7 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
         req_holder["req"] = _FakeReq(username="admin")
         r_status = await api.api_status()
         assert r_status["status"] == "ok"
-        assert r_status["data"]["plugin_version"] == "1.4.0"
+        assert r_status["data"]["plugin_version"] == "1.5.4"
         mem = r_status["data"]["memory"]
         assert mem["topic_count"] == 1
         assert mem["archived_count"] == 1
@@ -412,7 +412,7 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
         assert r_taste["data"]["recent_items"][0]["taste_reason"] == "橘猫反差萌太治愈"
         assert "橘猫反差萌太治愈" in r_taste["data"]["recent_reasons"]
 
-        assert api.unregister() == 42
+        assert api.unregister() == 44
     finally:
         await store.close()
 
@@ -520,11 +520,11 @@ def test_v1_3_0_dashboard_brand_themes_routes_and_static_parity() -> None:
     js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    # 1. Brand rename 「我会陪你刷视频」 + v1.4.0 + local logo.png
+    # 1. Brand rename 「我会陪你刷视频」 + v1.5.4 + local logo.png
     assert "<title>我会陪你刷视频" in html
     assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
     assert 'src="./logo.png"' in html
-    assert ">v1.4.0<" in html
+    assert ">v1.5.4<" in html
     logo_bytes = (DASHBOARD_DIR / "logo.png").read_bytes()
     assert logo_bytes.startswith(b"\x89PNG\r\n\x1a\n"), "views/dashboard/logo.png must be a valid PNG"
 
@@ -673,7 +673,7 @@ async def test_v1_3_1_config_validation_bindings_and_5_llm_slots(tmp_path: Path)
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        assert api.register() == 42
+        assert api.register() == 44
 
         # 1. Save whitelist_bindings as list[dict] with space.bilibili.com URL + dedup + 5 LLM slots
         patch_dict = {
@@ -952,8 +952,8 @@ def test_v1_3_1_dashboard_static_parity_and_smart_llm_slots() -> None:
     js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    # 1. Version v1.4.0 + brand intact
-    assert ">v1.4.0<" in html
+    # 1. Version v1.5.4 + brand intact
+    assert ">v1.5.4<" in html
     assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
 
     # 2. All 5 new v1.3.1 LLM slot data-cfg keys exist in index.html & _conf_schema.json
@@ -1090,8 +1090,8 @@ async def test_v1_3_3_embedding_provider_discovery_config_and_search_forwarding(
 
         req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
         web_api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
-        assert web_api.register() == 42
-        assert len(ctx.registered_web_apis) == 42
+        assert web_api.register() == 44
+        assert len(ctx.registered_web_apis) == 44
 
         # 1. GET /providers exposes embedding_providers + active/effective IDs
         prov_resp = await web_api.api_providers()
@@ -1108,7 +1108,7 @@ async def test_v1_3_3_embedding_provider_discovery_config_and_search_forwarding(
         st_resp = await web_api.api_status()
         assert st_resp["status"] == "ok"
         sdata = st_resp["data"]
-        assert sdata["plugin_version"] == "1.4.0"
+        assert sdata["plugin_version"] == "1.5.4"
         assert sdata["memory"]["embedding_available"] is True
         assert sdata["memory"]["embedding_provider_id"] == ""
         assert sdata["memory"]["effective_embedding_provider_id"] == "openai-emb-small"
@@ -1240,6 +1240,7 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     for dy_key in (
         "browser.channel",
         "browser.headless",
+        "browser.cdp_url",
         "browser.max_runs_before_recycle",
         "browser.page_timeout_s",
         "douyin_dm.daily_recycle_hour",
@@ -1253,8 +1254,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     all_dups = {k: c for k, c in Counter(all_keys).items() if c > 1}
     assert dups == {}, f"Duplicate data-cfg inside #settings-form: {dups}"
     assert all_dups == {}, f"Duplicate data-cfg across index.html: {all_dups}"
-    assert len(form_keys) == 136
-    assert len(all_keys) == 137
+    assert len(form_keys) == 144
+    assert len(all_keys) == 145
 
     # 2b. Verify ALL 9 model controls live in dedicated `models` sub-page, and other sub-pages stay clean
     m_models = re.search(r'<div id="settings-page-models"[\s\S]*?(?=<div id="settings-page-general-basic")', form_html)
@@ -1279,6 +1280,11 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "cfg-bili-reply-provider-hint",
         "cfg-embedding-provider",
         "embedding-availability-hint",
+        "decision-model-slot-card",
+        "decision-provider-status-pill",
+        "cfg-decision-provider",
+        "cfg-decision-scenes",
+        "decision-availability-hint",
         "settings-sec-llm-slots",
         "cfg-taste-provider",
         "cfg-pick-provider",
@@ -1292,6 +1298,16 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     assert 'data-cfg="comment_interact.reply_provider_id"' not in models_html
     assert 'data-cfg="understanding.long_video_provider_id"' in models_html
     assert 'data-cfg="understanding.long_video_threshold_s"' in models_html
+    assert 'data-cfg="decision.provider_id"' in models_html
+    for scene_id in (
+        "role_gate",
+        "candidate_triage",
+        "taste_and_gate",
+        "comment_gate",
+        "memory_recall",
+        "digest_refresh",
+    ):
+        assert f'data-decision-scene="{scene_id}"' in models_html, f"Missing decision scene chip: {scene_id}"
 
     assert 'id="cfg-vision-provider"' not in m_gen_basic.group(0)
     assert 'id="cfg-stt-provider"' not in m_gen_basic.group(0)
@@ -1405,6 +1421,26 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     ):
         assert html_tok in html, f"Missing HTML ergonomics marker: {html_tok}"
 
+    # Issue #39: bilibili_qq_share_mode 5-option parity across _conf_schema.json, Settings & Wizard selects
+    expected_bili_qq_modes = [
+        "smart_video_miniapp_link",
+        "smart_miniapp_video_link",
+        "smart_video_or_link",
+        "link_only",
+        "off",
+    ]
+    bili_qq_schema = schema["proactive"]["items"]["bilibili_qq_share_mode"]
+    assert bili_qq_schema["options"] == expected_bili_qq_modes
+    assert len(bili_qq_schema["labels"]) == len(expected_bili_qq_modes)
+    assert bili_qq_schema["default"] == "smart_video_miniapp_link"
+    for sel_pat, sel_name in (
+        (r'<select\b[^>]*data-cfg="proactive\.bilibili_qq_share_mode"[^>]*>([\s\S]*?)</select>', "settings bilibili_qq_share_mode"),
+        (r'<select\b[^>]*id="wiz-mode-bili-qq"[^>]*>([\s\S]*?)</select>', "wizard #wiz-mode-bili-qq"),
+    ):
+        m_sel = re.search(sel_pat, html)
+        assert m_sel, f"Missing select for {sel_name}"
+        assert re.findall(r'<option\s+value="([^"]+)"', m_sel.group(1)) == expected_bili_qq_modes
+
     # Verify zero <11.5px tiny font sizes remain in styles.css
     assert re.findall(r"font-size:\s*(?:10(?:\.\d+)?|11(?:\.[0-4]\d*)?)px\b", css) == []
 
@@ -1412,6 +1448,9 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "switchSettingsPage",
         "populateEmbeddingProviderSelect",
         "updateEmbeddingAvailabilityHint",
+        "populateDecisionProviderSelect",
+        "updateDecisionAvailabilityAndCrossSlotHints",
+        "decision_providers",
         "formatProviderLabel",
         "syncSettingsToggleRows",
         "computeSettingsDiff",
@@ -1435,6 +1474,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "resolveAudioStatusBadge",
         "renderCommentInteractDouyinStatus",
         "handleRunDouyinCommentInteract",
+        "smart_miniapp_video_link",
+        "小程序卡片优先（卡片 → 短 MP4 → 链接）",
         "proactive_authorized",
         "is_core",
         "核心主人",

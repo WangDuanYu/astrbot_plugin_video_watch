@@ -1,6 +1,6 @@
 """AstrBot built-in Dashboard Web API backend for astrbot_plugin_video_watch.
 
-Implements all 37 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
+Implements all 44 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
 AstrBot 4.29.4 PluginView iframe bridge (`window.AstrBotPluginView.apiGet/apiPost`) contract:
 - Every route verifies an authenticated AstrBot Dashboard operator (`request.username`).
 - Every route returns the standard JSON envelope `{"status": "ok"|"error", "message": ..., "data": ...}`.
@@ -28,9 +28,25 @@ from uuid import uuid4
 
 from astrbot.api import logger
 
-from ..models import UNLIMITED_CAP, is_unlimited_cap
-from ..network import validate_proxy_url
+from ..decision_client import inspect_decision_providers
+from ..media.understand import (
+    infer_provider_modalities,
+    provider_is_vision_recommended,
+)
+from ..models import (
+    ALL_DECISION_SCENES,
+    UNLIMITED_CAP,
+    VALID_BILIBILI_QQ_SHARE_MODES,
+    VALID_DECISION_SCENES,
+    is_unlimited_cap,
+)
+from ..network import validate_cdp_url, validate_proxy_url
 from ..provider_guard import host_chat_providers_ready, host_stt_providers_ready
+from ..providers.bilibili.risk_hub import (
+    ACCOUNT_RISK_BREAKER_KEY,
+    BilibiliRiskHub,
+    validate_local_quiet_hours,
+)
 from .cover_helper import CoverBackfillManager, CoverProxyFetcher
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
@@ -39,6 +55,21 @@ API_PREFIX = f"/{PLUGIN_NAME}"
 QR_SESSION_TTL_S = 180.0
 MAX_QR_SESSIONS = 16
 DOUYIN_QR_START_TIMEOUT_S = 90.0
+_COMPANION_TARGET_IDS_MAX = 64
+_COMPANION_TARGET_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def redact_identifier(raw: str | None) -> str:
+    """Mask sensitive user IDs or session tails (avoids circular top-level companion import)."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if ":" in text:
+        prefix, tail = text.rsplit(":", 1)
+        return f"{prefix}:{redact_identifier(tail)}"
+    if len(text) <= 4:
+        return "***"
+    return f"{text[:2]}***{text[-2:]}"
 
 _SCHEMA_PATH = Path(__file__).resolve().parent.parent.parent / "_conf_schema.json"
 
@@ -147,26 +178,6 @@ _LEGACY_PRESET_ALIASES: dict[str, str] = {
     "dual_dm_companion": "card_dm_chat_qq",
 }
 
-_VISION_HINT_TOKENS: tuple[str, ...] = (
-    "gemini",
-    "gpt-4o",
-    "gpt-4.1",
-    "gpt-5",
-    "claude-3",
-    "claude-4",
-    "claude-sonnet",
-    "claude-opus",
-    "qwen-vl",
-    "qwen2-vl",
-    "qwen2.5-vl",
-    "glm-4v",
-    "glm-5",
-    "vl",
-    "vision",
-    "deepseek-v4",
-    "kimi",
-)
-
 
 def _format_provider_label(pid: Any, model: Any = "", *, include_plain_source: bool = False) -> str:
     """Format a provider label following AstrBot's `<channel>/<model>` convention."""
@@ -266,6 +277,29 @@ def _load_schema_defaults() -> tuple[
             defaults[s_str] = sec_defaults
             allowed[s_str] = sec_keys
             meta_map[s_str] = sec_meta
+    pro_meta = meta_map.setdefault("proactive", {})
+    bili_qq_meta = pro_meta.get("bilibili_qq_share_mode")
+    if isinstance(bili_qq_meta, dict):
+        existing_opts = list(bili_qq_meta.get("options") or [])
+        for mode in VALID_BILIBILI_QQ_SHARE_MODES:
+            if mode not in existing_opts:
+                existing_opts.append(mode)
+        bili_qq_meta["options"] = existing_opts
+    dec_defaults = defaults.setdefault("decision", {})
+    dec_allowed = allowed.setdefault("decision", set())
+    dec_meta = meta_map.setdefault("decision", {})
+    if "provider_id" not in dec_allowed:
+        dec_allowed.add("provider_id")
+        dec_defaults["provider_id"] = ""
+        dec_meta["provider_id"] = {"type": "string", "options": None, "default": ""}
+    if "enabled_scenes" not in dec_allowed:
+        dec_allowed.add("enabled_scenes")
+        dec_defaults["enabled_scenes"] = list(ALL_DECISION_SCENES)
+        dec_meta["enabled_scenes"] = {
+            "type": "list",
+            "options": None,
+            "default": list(ALL_DECISION_SCENES),
+        }
     return defaults, allowed, meta_map
 
 
@@ -274,6 +308,7 @@ _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | fl
     ("extract", "download_timeout_s"): (15, 600),
     ("extract", "http_timeout_s"): (5, 120),
     ("extract", "download_concurrency"): (1, 12),
+    ("understanding", "native_video_target_mb"): (2.0, 14.0),
     ("understanding", "long_video_threshold_s"): (30, 3600),
     ("comment_interact", "web_search_timeout_s"): (3, 25),
     ("comment_interact", "watch_video_timeout_s"): (15, 300),
@@ -289,6 +324,8 @@ _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | fl
     ("proactive", "owner_taste_bias_weight"): (0.0, 3.0),
     ("comment_interact", "douyin_poll_interval_minutes"): (10, 240),
     ("comment_interact", "douyin_min_reply_interval_s"): (60, 1800),
+    ("bilibili_risk", "shadow_hidden_pause_threshold"): (1, 10),
+    ("bilibili_risk", "write_max_per_minute"): (1, 30),
 }
 
 _UNLIMITED_CAP_KEYS: dict[tuple[str, str], tuple[int, int | None]] = {
@@ -542,6 +579,60 @@ def _validate_config_value(
     vtype = str(meta.get("type") or "").strip().lower()
     options = meta.get("options")
 
+    if (sec_name, key) == ("decision", "provider_id"):
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError(f"配置项 {full_key} 必须为文本字符串")
+        cleaned_pid = _COMPANION_TARGET_CTRL_RE.sub("", value).strip()
+        if len(cleaned_pid) > 128:
+            raise ValueError(f"配置项 {full_key} 长度不能超过 128 字符")
+        return cleaned_pid
+
+    if (sec_name, key) == ("decision", "enabled_scenes"):
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"配置项 {full_key} 必须为列表")
+        out_scenes: list[str] = []
+        seen_scenes: set[str] = set()
+        for item in value:
+            if item is None:
+                continue
+            if not isinstance(item, str):
+                raise ValueError(f"配置项 {full_key} 列表项必须为场景名称文本")
+            sc = _COMPANION_TARGET_CTRL_RE.sub("", item).strip().lower()
+            if not sc:
+                continue
+            if sc not in VALID_DECISION_SCENES:
+                raise ValueError(
+                    f"配置项 {full_key} 包含不支持的场景：{sc}（支持：{list(ALL_DECISION_SCENES)}）"
+                )
+            if sc not in seen_scenes:
+                seen_scenes.add(sc)
+                out_scenes.append(sc)
+        return out_scenes
+
+    if (sec_name, key) == ("companion", "target_user_ids"):
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"配置项 {full_key} 必须为列表")
+        out_tids: list[str] = []
+        seen_tids: set[str] = set()
+        for item in value:
+            if item is None:
+                continue
+            if not isinstance(item, str):
+                raise ValueError(f"配置项 {full_key} 列表项必须为文本字符串")
+            cleaned_tid = _COMPANION_TARGET_CTRL_RE.sub("", item).strip()
+            if not cleaned_tid:
+                continue
+            if len(cleaned_tid) > 160:
+                raise ValueError(f"配置项 {full_key} 单项长度过长")
+            if cleaned_tid not in seen_tids:
+                seen_tids.add(cleaned_tid)
+                out_tids.append(cleaned_tid)
+        if len(out_tids) > _COMPANION_TARGET_IDS_MAX:
+            raise ValueError(f"配置项 {full_key} 最多支持 {_COMPANION_TARGET_IDS_MAX} 个分享对象")
+        return out_tids
+
     if (sec_name, key) == ("comment_interact", "whitelist_bindings"):
         parsed_bindings = _parse_whitelist_bindings_list(value, strict=True)
         return [_format_binding_str(b) for b in parsed_bindings]
@@ -647,6 +738,12 @@ def _validate_config_value(
             raise ValueError(f"配置项 {full_key} 仅支持以下取值：{options}")
         if (sec_name, key) == ("extract", "bilibili_preferred_qn") and num not in (16, 32, 64, 80):
             raise ValueError(f"配置项 {full_key} 仅支持以下取值：[16, 32, 64, 80]")
+        if (sec_name, key) == ("bilibili_risk", "write_max_per_day"):
+            if num == UNLIMITED_CAP:
+                return UNLIMITED_CAP
+            if num < 1:
+                raise ValueError(f"配置项 {full_key} 仅支持 -1（无上限）或不小于 1 的整数")
+            return num
         if (sec_name, key) in _ZERO_UNLIMITED_NORMALIZE_KEYS and num == UNLIMITED_CAP:
             num = 0
         cap_bounds = _UNLIMITED_CAP_KEYS.get((sec_name, key))
@@ -724,6 +821,10 @@ def _validate_config_value(
             raise ValueError(f"配置项 {full_key} 仅支持以下选项：{options}")
         if full_key == "network.proxy_url" and sval:
             sval = validate_proxy_url(sval)
+        elif full_key == "browser.cdp_url":
+            sval = validate_cdp_url(sval)
+        elif full_key == "bilibili_risk.local_quiet_hours":
+            sval = validate_local_quiet_hours(sval)
         return sval
 
     return copy.deepcopy(value)
@@ -783,32 +884,8 @@ def _wrap_handler(handler: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def _read_provider_modalities(prov: Any) -> list[str]:
-    """Best-effort inspect modalities supported by an AstrBot Provider instance."""
-    for attr in ("modalities", "supported_modalities"):
-        raw = getattr(prov, attr, None)
-        if isinstance(raw, (list, tuple, set)):
-            vals = [str(x).strip().lower() for x in raw if str(x).strip()]
-            if vals:
-                return vals
-    cfg = getattr(prov, "provider_config", None)
-    if isinstance(cfg, Mapping):
-        raw = cfg.get("modalities")
-        if isinstance(raw, (list, tuple, set)):
-            vals = [str(x).strip().lower() for x in raw if str(x).strip()]
-            if vals:
-                return vals
-    meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
-    model_name = str(
-        (cfg.get("model_config", {}) if isinstance(cfg, Mapping) else {}).get("model", "")
-        or getattr(prov, "model_name", "")
-        or getattr(meta, "model", "")
-        or ""
-    ).lower()
-    if any(tok in model_name for tok in _VISION_HINT_TOKENS):
-        if "gemini" in model_name:
-            return ["text", "image", "video", "audio"]
-        return ["text", "image"]
-    return ["text"]
+    """Delegate modality inspection to `understand.infer_provider_modalities` (single source of truth)."""
+    return infer_provider_modalities(prov)
 
 
 def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
@@ -826,11 +903,7 @@ def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
         or ""
     ).strip()
     modalities = _read_provider_modalities(prov)
-    recommended = bool(
-        "video" in modalities
-        or "image" in modalities
-        or any(tok in model.lower() for tok in _VISION_HINT_TOKENS)
-    )
+    recommended = provider_is_vision_recommended(prov)
     return {
         "id": pid,
         "model": model,
@@ -842,7 +915,7 @@ def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
 
 
 class VideoWatchWebAPI:
-    """Owns and registers all 42 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
+    """Owns and registers all 44 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
 
     def __init__(
         self,
@@ -852,6 +925,7 @@ class VideoWatchWebAPI:
     ) -> None:
         self.plugin = plugin
         self._request_getter = request_getter or _get_astrbot_web_request
+        self._config_lock = asyncio.Lock()
         self._registered_routes: list[tuple[str, object]] = []
         self._bili_qr_sessions: dict[str, dict[str, Any]] = {}
         self._douyin_qr_sessions: dict[str, dict[str, Any]] = {}
@@ -874,6 +948,7 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/auth/bilibili/qr/start", self.api_bili_qr_start, ["POST"], "Start Bilibili QR login"),
             (f"{API_PREFIX}/auth/bilibili/qr/poll", self.api_bili_qr_poll, ["GET"], "Poll Bilibili QR login"),
             (f"{API_PREFIX}/auth/bilibili/logout", self.api_bili_logout, ["POST"], "Logout Bilibili account"),
+            (f"{API_PREFIX}/bilibili/room-access", self.api_room_media, ["POST"], "Manage Watch Together private Bilibili room playback access"),
             (f"{API_PREFIX}/auth/bilibili/cookie", self.api_bili_cookie_import, ["POST"], "Import Bilibili credentials"),
             (f"{API_PREFIX}/auth/douyin/qr/start", self.api_douyin_qr_start, ["POST"], "Start Douyin QR login"),
             (f"{API_PREFIX}/auth/douyin/qr/poll", self.api_douyin_qr_poll, ["GET"], "Poll Douyin QR login"),
@@ -908,10 +983,11 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/comment-interact/status", self.api_comment_interact_status, ["GET"], "Read Bilibili comment @-interact status and history"),
             (f"{API_PREFIX}/comment-interact/run", self.api_comment_interact_run, ["POST"], "Trigger one-shot Bilibili comment @-interact poll or dry-run"),
             (f"{API_PREFIX}/ui/theme", self.api_set_ui_theme, ["POST"], "Persist dashboard UI theme preference"),
+            (f"{API_PREFIX}/token-usage", self._handle_token_usage, ["GET"], "Read token usage analytics and recent model call history"),
         ]
 
     def register(self) -> int:
-        """Register all 42 routes on `plugin.context.register_web_api()`."""
+        """Register all 44 routes on `plugin.context.register_web_api()`."""
         ctx = getattr(self.plugin, "context", None)
         register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
         if not callable(register_fn):
@@ -1027,7 +1103,12 @@ class VideoWatchWebAPI:
             merged[sec_name] = sec_out
         return merged
 
-    def _sync_douyin_platform_config(self, douyin_dm_cfg: Mapping[str, Any]) -> None:
+    def _sync_douyin_platform_config(
+        self,
+        douyin_dm_cfg: Mapping[str, Any],
+        *,
+        save_sync: bool = True,
+    ) -> Callable[[], Any] | None:
         """Sync `douyin_dm` settings to AstrBot's `platform` `douyin` entry and live adapter config."""
         watched = [
             str(x).strip()
@@ -1037,6 +1118,7 @@ class VideoWatchWebAPI:
         active_poll = _safe_int(douyin_dm_cfg.get("active_poll_seconds"), 4, lo=1, hi=300)
         idle_poll = _safe_int(douyin_dm_cfg.get("idle_poll_seconds"), 18, lo=2, hi=600)
 
+        pending_core_saver: Callable[[], Any] | None = None
         ctx = getattr(self.plugin, "context", None)
         get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
         if callable(get_cfg):
@@ -1054,7 +1136,10 @@ class VideoWatchWebAPI:
                     if changed:
                         save_core = getattr(core_cfg, "save_config", None)
                         if callable(save_core):
-                            save_core()
+                            if save_sync:
+                                save_core()
+                            else:
+                                pending_core_saver = save_core
             except Exception as exc:
                 logger.debug("Syncing douyin_dm to core platform config skipped: %s", exc)
 
@@ -1084,8 +1169,13 @@ class VideoWatchWebAPI:
                 inst_cfg["watched_conversations"] = list(watched)
                 inst_cfg["active_poll_seconds"] = active_poll
                 inst_cfg["idle_poll_seconds"] = idle_poll
+        return pending_core_saver
 
     async def _apply_config_patch(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        async with self._config_lock:
+            return await self._apply_config_patch_unlocked(patch)
+
+    async def _apply_config_patch_unlocked(self, patch: Mapping[str, Any]) -> dict[str, Any]:
         # Phase 1: strictly validate and coerce ALL incoming values BEFORE mutating plugin.config
         validated: dict[str, dict[str, Any]] = {}
         for sec_name, sec_patch in patch.items():
@@ -1118,11 +1208,15 @@ class VideoWatchWebAPI:
 
         saver = getattr(target_cfg, "save_config", None)
         if callable(saver):
-            saver()
+            await asyncio.to_thread(saver)
 
         if "douyin_dm" in validated:
             merged_now = self._build_full_config_view()
-            self._sync_douyin_platform_config(merged_now.get("douyin_dm", {}))
+            core_saver = self._sync_douyin_platform_config(
+                merged_now.get("douyin_dm", {}), save_sync=False
+            )
+            if callable(core_saver):
+                await asyncio.to_thread(core_saver)
 
         reloader = getattr(self.plugin, "apply_config_update", None)
         if callable(reloader):
@@ -1162,6 +1256,38 @@ class VideoWatchWebAPI:
                     from ..companion.proactive import ProactiveConfig
 
                     pro_obj.proactive_config = ProactiveConfig.from_plugin_config(merged_after)
+                except Exception:
+                    pass
+        if "decision" in validated:
+            dc_obj = getattr(self.plugin, "decision_client", None)
+            upd_dc = getattr(dc_obj, "update_config", None) if dc_obj is not None else None
+            if callable(upd_dc):
+                try:
+                    upd_dc(merged_after)
+                except Exception:
+                    pass
+        if "companion" in validated:
+            bridge_obj = getattr(self.plugin, "bridge", None)
+            if bridge_obj is not None:
+                try:
+                    from ..companion.bridge import CompanionBridgeConfig
+
+                    cur_bcfg = getattr(bridge_obj, "config", None)
+                    if cur_bcfg is None or isinstance(cur_bcfg, CompanionBridgeConfig):
+                        bridge_obj.config = CompanionBridgeConfig.from_plugin_config(merged_after)
+                    elif isinstance(cur_bcfg, dict):
+                        comp_after = merged_after.get("companion", {})
+                        if isinstance(comp_after, Mapping):
+                            cur_bcfg.update(comp_after)
+                    else:
+                        new_bcfg = CompanionBridgeConfig.from_plugin_config(merged_after)
+                        for attr in (
+                            "prefer_private_companion",
+                            "source_owner",
+                            "contact_purpose",
+                            "target_user_ids",
+                        ):
+                            setattr(cur_bcfg, attr, getattr(new_bcfg, attr))
                 except Exception:
                     pass
 
@@ -1496,13 +1622,26 @@ class VideoWatchWebAPI:
             "count": len(items) if items else (1 if active_id else 0),
         }
 
+    def _inspect_decision_status(self, configured_decision_id: str = "") -> dict[str, Any]:
+        """Probe AstrBot's configured `ProviderType.DECISION` providers silently (fail-open across 4.27-4.30)."""
+        ctx = getattr(self.plugin, "context", None)
+        dc = getattr(self.plugin, "decision_client", None)
+        rtypes = getattr(dc, "_injected_types", None) if dc is not None else None
+        extra_provs = getattr(dc, "_mock_providers", ()) if dc is not None else ()
+        return inspect_decision_providers(
+            ctx,
+            configured_provider_id=configured_decision_id,
+            runtime_types=rtypes,
+            extra_providers=extra_provs,
+        )
+
     def _captcha_cooldown_seconds(self) -> int:
         cfg = self._build_full_config_view()
         mins = _safe_int(cfg.get("policy", {}).get("captcha_cooldown_minutes", 120), 120, lo=1)
         return max(60, mins * 60)
 
     def _reset_bili_runtime_breakers(self) -> None:
-        """Reset in-memory Bilibili risk gate and comment cooldowns alongside SQLite circuits."""
+        """Reset in-memory Bilibili risk gate, comment cooldowns, and live DM adapter cooldowns."""
         clear_bili = getattr(self.plugin, "clear_bilibili_adapter_breaker", None)
         if callable(clear_bili):
             try:
@@ -1511,7 +1650,11 @@ class VideoWatchWebAPI:
                 pass
         bili_http = getattr(self.plugin, "bili_http_client", None)
         risk_gate = getattr(bili_http, "risk_gate", None) if bili_http is not None else None
-        reset_gate = getattr(risk_gate, "reset", None) if risk_gate is not None else None
+        reset_gate = (
+            (getattr(risk_gate, "clear_all", None) or getattr(risk_gate, "reset", None))
+            if risk_gate is not None
+            else None
+        )
         if callable(reset_gate):
             try:
                 reset_gate()
@@ -1524,6 +1667,68 @@ class VideoWatchWebAPI:
                 clear_cd()
             except Exception:
                 pass
+        dm_adapter = self._find_primary_bili_dm_adapter()
+        clear_dm = getattr(dm_adapter, "clear_rate_limit", None) if dm_adapter is not None else None
+        if callable(clear_dm):
+            try:
+                clear_dm()
+            except Exception:
+                pass
+
+    def _find_primary_bili_dm_adapter(self) -> Any:
+        finder = getattr(self.plugin, "_find_live_bili_dm_adapters", None)
+        if callable(finder):
+            try:
+                items = list(finder() or ())
+                if items:
+                    return items[0]
+            except Exception:
+                pass
+        return getattr(self.plugin, "bili_dm_adapter", None)
+
+    def _get_or_init_bili_risk_hub(self, cfg: Mapping[str, Any] | None = None) -> BilibiliRiskHub | None:
+        hub = getattr(self.plugin, "bili_risk_hub", None)
+        if hub is not None:
+            return hub
+        store = getattr(self.plugin, "store", None)
+        watch_cfg = getattr(self.plugin, "watch_config", None)
+        if store is None and watch_cfg is None and cfg is None:
+            return None
+        hub = BilibiliRiskHub(store=store, config=(watch_cfg or cfg))
+        try:
+            setattr(self.plugin, "bili_risk_hub", hub)
+        except Exception:
+            pass
+        return hub
+
+    async def _build_bili_risk_snapshot(self, cfg: Mapping[str, Any]) -> dict[str, Any]:
+        """Build the locked `bili_risk` projection for `GET /status` and `POST /breaker/reset`."""
+        risk_cfg = cfg.get("bilibili_risk", {}) if isinstance(cfg.get("bilibili_risk"), Mapping) else {}
+        store = getattr(self.plugin, "store", None)
+        hub = getattr(self.plugin, "bili_risk_hub", None)
+        dm_adapter = self._find_primary_bili_dm_adapter()
+        if hub is not None and callable(getattr(hub, "get_snapshot", None)):
+            try:
+                snap = await hub.get_snapshot(
+                    store=store,
+                    comment_client=getattr(self.plugin, "bili_comment_client", None),
+                    http_client=getattr(self.plugin, "bili_http_client", None),
+                    dm_adapter=dm_adapter,
+                )
+                if isinstance(snap, Mapping):
+                    return dict(snap)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("[%s] bili_risk snapshot degraded softly: %s", PLUGIN_NAME, exc)
+
+        fallback_hub = BilibiliRiskHub(store=store, config=risk_cfg)
+        return await fallback_hub.get_snapshot(
+            store=store,
+            comment_client=getattr(self.plugin, "bili_comment_client", None),
+            http_client=getattr(self.plugin, "bili_http_client", None),
+            dm_adapter=dm_adapter,
+        )
 
     # ------------------------------------------------------------------
     # 1. GET /status
@@ -1605,6 +1810,25 @@ class VideoWatchWebAPI:
         dy_snap = shared_browser.status_snapshot() if shared_browser is not None else {}
         dy_logged = bool(dy_snap.get("is_logged_in", False))
         dy_captcha = bool(dy_snap.get("captcha_tripped", False))
+        dy_effective_headless = self._effective_douyin_headless(shared_browser, dy_snap)
+        watch_cfg_obj = getattr(self.plugin, "watch_config", None)
+        browser_cfg = cfg.get("browser", {}) if isinstance(cfg.get("browser"), Mapping) else {}
+        dy_cdp_mode = (
+            bool(dy_snap.get("cdp_mode"))
+            if "cdp_mode" in dy_snap
+            else bool(
+                str(
+                    browser_cfg.get("cdp_url")
+                    or getattr(watch_cfg_obj, "browser_cdp_url", "")
+                    or ""
+                ).strip()
+            )
+        )
+        dy_cdp_connected = bool(dy_snap.get("cdp_connected", False))
+        dy_snap_captcha_rem = max(
+            0,
+            int(math.ceil(_safe_float(dy_snap.get("captcha_remaining_s", 0), 0.0, lo=0.0))),
+        )
         dy_uid = str(
             (getattr(dm_client, "self_uid", "") if dm_client is not None else "")
             or dy_snap.get("self_uid", "")
@@ -1630,14 +1854,6 @@ class VideoWatchWebAPI:
             )
         )
         dy_nick = dy_nick_real if dy_logged else ""
-        if dy_captcha:
-            dy_status_text = "遇到安全验证，已暂停保护"
-        elif dy_logged and dy_verified:
-            dy_status_text = "已在线核验（账号在线，可用于刷抖音与私信）"
-        elif dy_logged:
-            dy_status_text = "已导入登录凭证（尚未在线核验用户名，可点「刷新状态」复核或点「退出登录」清除）"
-        else:
-            dy_status_text = "未登录（免登录也可直接看链接）"
 
         # Bilibili account snapshot (never exposes SESSDATA/bili_jct!)
         bili_auth = getattr(self.plugin, "bili_auth", None)
@@ -1762,6 +1978,30 @@ class VideoWatchWebAPI:
             }
             for item in raw_breakers
         ]
+        dy_store_captcha_rem = max(
+            (
+                int(item.get("remaining_s", 0))
+                for item in breakers
+                if item.get("key") == "browser_captcha"
+            ),
+            default=0,
+        )
+        dy_captcha_remaining_s = max(dy_snap_captcha_rem, dy_store_captcha_rem)
+        dy_captcha = bool(dy_captcha or dy_captcha_remaining_s > 0)
+        if dy_captcha:
+            dy_status_text = (
+                "安全冷却保护中（仅暂停抖音自动刷片与抖音私信；粘贴抖音链接看片、抖音热榜与 B 站均正常可用）"
+            )
+        elif dy_cdp_mode and dy_cdp_connected and dy_logged and dy_verified:
+            dy_status_text = "已接管本机浏览器并在线核验（账号在线，可用于刷抖音与私信）"
+        elif dy_logged and dy_verified:
+            dy_status_text = "已在线核验（账号在线，可用于刷抖音与私信）"
+        elif dy_logged:
+            dy_status_text = "已导入登录凭证（尚未在线核验用户名，可点「刷新状态」复核或点「退出登录」清除）"
+        elif dy_cdp_mode and dy_cdp_connected:
+            dy_status_text = "已接管本机浏览器（尚未检测到抖音登录，请在本机浏览器登录抖音后刷新状态）"
+        else:
+            dy_status_text = "未登录（免登录也可直接看链接）"
         watchlist_pending_count = 0
         if store is not None and callable(getattr(store, "list_watchlist", None)):
             try:
@@ -1903,6 +2143,9 @@ class VideoWatchWebAPI:
 
         configured_emb_id = str(mem_cfg.get("embedding_provider_id") or "").strip()
         emb_info = await self._inspect_embedding_status(configured_embedding_id=configured_emb_id)
+        dec_cfg = cfg.get("decision", {}) if isinstance(cfg.get("decision"), Mapping) else {}
+        configured_decision_id = str(dec_cfg.get("provider_id") or "").strip()
+        dec_info = self._inspect_decision_status(configured_decision_id=configured_decision_id)
 
         memory_summary = {
             "fts5_enabled": bool(getattr(store, "_fts5_enabled", False)) if store is not None else False,
@@ -1923,13 +2166,15 @@ class VideoWatchWebAPI:
         }
 
         ui_theme = await self._load_ui_theme(username)
+        bili_risk_snapshot = await self._build_bili_risk_snapshot(cfg)
 
         return _ok(
             {
-                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.4.0")),
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.5.4")),
                 "ui": {
                     "theme": ui_theme,
                 },
+                "bili_risk": bili_risk_snapshot,
                 "stt_available": stt_info["available"],
                 "stt_provider_id": stt_info["effective_id"],
                 "watchlist_pending_count": watchlist_pending_count,
@@ -1943,6 +2188,11 @@ class VideoWatchWebAPI:
                         "avatar": dy_avatar if dy_logged else "",
                         "status_text": dy_status_text,
                         "captcha_tripped": dy_captcha,
+                        "effective_headless": dy_effective_headless,
+                        "cdp_mode": dy_cdp_mode,
+                        "cdp_connected": dy_cdp_connected,
+                        "captcha_remaining_s": dy_captcha_remaining_s,
+                        "http_watch_available": True,
                     },
                     "bilibili": {
                         "logged_in": bili_logged,
@@ -1982,6 +2232,15 @@ class VideoWatchWebAPI:
                         hi=3600,
                     ),
                     "active_provider_id": active_provider_id,
+                    "native_video_target_mb": round(
+                        _safe_float(
+                            und.get("native_video_target_mb", 9.5),
+                            9.5,
+                            lo=2.0,
+                            hi=14.0,
+                        ),
+                        2,
+                    ),
                     "understanding_timeout_s": _safe_int(und.get("understanding_timeout_s", 60), 60, lo=5),
                     "stt_available": stt_info["available"],
                     "stt_provider_id": stt_info["effective_id"],
@@ -1992,6 +2251,11 @@ class VideoWatchWebAPI:
                     "use_stt_fallback": use_stt_fallback,
                     "enable_ad_filter": bool(und.get("enable_ad_filter", True)),
                     "enable_scene_keyframes": bool(und.get("enable_scene_keyframes", True)),
+                    "decision_supported": dec_info["decision_supported"],
+                    "decision_available": dec_info["available"],
+                    "decision_provider_id": dec_info["effective_decision_provider_id"],
+                    "decision_provider_label": dec_info["effective_decision_provider_label"],
+                    "decision_supports_multimodal": dec_info["effective_decision_supports_multimodal"],
                 },
                 "usage": {
                     "date": str(usage.get("date", "") or today_str),
@@ -2145,12 +2409,36 @@ class VideoWatchWebAPI:
             label = str(item.get("label") or call_name or display_name or tid or umo).strip()
             note = str(item.get("note") or "").strip()
             raw_auth = item.get("proactive_authorized")
-            proactive_authorized = True if raw_auth is None else bool(raw_auth)
+            raw_auth_status = str(item.get("auth_status") or "").strip().lower()
+            umo_parts = [p.strip() for p in umo.split(":")] if umo else []
+            raw_scope_kind = str(item.get("scope_kind") or item.get("kind") or "").strip().lower()
+            is_non_private_umo = (
+                len(umo_parts) >= 3
+                and bool(umo_parts[1])
+                and umo_parts[1].lower() not in {"friendmessage", "private", "dm", "directmessage"}
+            ) or (
+                bool(raw_scope_kind)
+                and raw_scope_kind not in {"private", "dm", "friend", "direct"}
+            )
+            if is_non_private_umo or raw_auth_status == "proactive_denied":
+                proactive_authorized = False
+            elif raw_auth is None:
+                proactive_authorized = True
+            else:
+                proactive_authorized = bool(raw_auth)
             is_core = bool(item.get("is_core", False))
+            eff_id = tid or umo
+            raw_id_masked = str(item.get("id_masked") or "").strip()
+            id_masked = raw_id_masked or (redact_identifier(eff_id) if eff_id else "")
+            raw_umo_masked = str(item.get("umo_masked") or "").strip()
+            umo_masked = raw_umo_masked or (redact_identifier(umo) if umo else "")
+            auth_status = "authorized" if proactive_authorized else "proactive_denied"
             out.append(
                 {
-                    "id": tid or umo,
+                    "id": eff_id,
+                    "id_masked": id_masked,
                     "umo": umo,
+                    "umo_masked": umo_masked,
                     "platform": platform,
                     "display_name": display_name,
                     "call_name": call_name,
@@ -2160,10 +2448,199 @@ class VideoWatchWebAPI:
                     "label": label,
                     "note": note,
                     "proactive_authorized": proactive_authorized,
+                    "auth_status": auth_status,
                     "is_core": is_core,
                 }
             )
         return out
+
+    def _is_companion_connected(self, companion_targets: list[dict[str, Any]]) -> bool:
+        """Detect whether private_companion is actively loaded across real bridge & lightweight stubs."""
+        bridge = getattr(self.plugin, "bridge", None)
+        if bridge is None:
+            return False
+        status_fn = getattr(bridge, "status", None)
+        if callable(status_fn):
+            try:
+                bstat = status_fn()
+                if isinstance(bstat, Mapping) and "private_companion_loaded" in bstat:
+                    return bool(bstat.get("private_companion_loaded", False))
+            except Exception:
+                pass
+        disc_fn = getattr(bridge, "discover_api", None)
+        if callable(disc_fn):
+            try:
+                triple = disc_fn()
+                if isinstance(triple, tuple) and len(triple) >= 1:
+                    return triple[0] is not None
+            except Exception:
+                pass
+        det_fn = getattr(bridge, "detect", None)
+        if callable(det_fn):
+            try:
+                return bool(det_fn())
+            except Exception:
+                pass
+        return bool(companion_targets)
+
+    def _build_companion_share_summary(
+        self,
+        *,
+        cfg: Mapping[str, Any],
+        companion_targets: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Build read-only summary of effective proactive video share targets (Issue #34)."""
+        raw_plugin_cfg = getattr(self.plugin, "config", None)
+        raw_comp = (
+            raw_plugin_cfg.get("companion")
+            if isinstance(raw_plugin_cfg, Mapping) and isinstance(raw_plugin_cfg.get("companion"), Mapping)
+            else {}
+        )
+        comp_view = cfg.get("companion") if isinstance(cfg.get("companion"), Mapping) else {}
+        bridge_cfg = getattr(getattr(self.plugin, "bridge", None), "config", None)
+
+        if "prefer_private_companion" in raw_comp:
+            prefer_pc = bool(comp_view.get("prefer_private_companion", True))
+        elif bridge_cfg is not None:
+            raw_pref = (
+                bridge_cfg.get("prefer_private_companion", True)
+                if isinstance(bridge_cfg, Mapping)
+                else getattr(bridge_cfg, "prefer_private_companion", True)
+            )
+            prefer_pc = (
+                raw_pref
+                if isinstance(raw_pref, bool)
+                else str(raw_pref).strip().lower() in ("1", "true", "yes", "on")
+            )
+        else:
+            prefer_pc = bool(comp_view.get("prefer_private_companion", True))
+
+        if "target_user_ids" in raw_comp:
+            raw_target_ids = comp_view.get("target_user_ids") or []
+        elif bridge_cfg is not None:
+            b_ids = (
+                bridge_cfg.get("target_user_ids")
+                if isinstance(bridge_cfg, Mapping)
+                else getattr(bridge_cfg, "target_user_ids", None)
+            )
+            raw_target_ids = b_ids if b_ids is not None else (comp_view.get("target_user_ids") or [])
+        else:
+            raw_target_ids = comp_view.get("target_user_ids") or []
+
+        configured_ids: list[str] = []
+        seen_cfg: set[str] = set()
+        if isinstance(raw_target_ids, (list, tuple)):
+            for item in raw_target_ids:
+                if not isinstance(item, str):
+                    continue
+                cid = _COMPANION_TARGET_CTRL_RE.sub("", item).strip()
+                if cid and cid not in seen_cfg:
+                    seen_cfg.add(cid)
+                    configured_ids.append(cid)
+                    if len(configured_ids) >= _COMPANION_TARGET_IDS_MAX:
+                        break
+
+        companion_connected = self._is_companion_connected(companion_targets)
+
+        by_id: dict[str, dict[str, Any]] = {}
+        by_umo: dict[str, dict[str, Any]] = {}
+        for t in companion_targets:
+            tid = str(t.get("id") or "").strip()
+            tumo = str(t.get("umo") or "").strip()
+            if tid and tid not in by_id:
+                by_id[tid] = t
+            if tumo and tumo not in by_umo:
+                by_umo[tumo] = t
+
+        def _to_effective_item(t: Mapping[str, Any]) -> dict[str, Any]:
+            tid = str(t.get("id") or "").strip()
+            auth = bool(t.get("proactive_authorized", True))
+            return {
+                "id": tid,
+                "id_masked": str(t.get("id_masked") or redact_identifier(tid)),
+                "label": str(t.get("label") or "").strip(),
+                "display_name": str(t.get("display_name") or "").strip(),
+                "call_name": str(t.get("call_name") or "").strip(),
+                "role_name": str(t.get("role_name") or "").strip(),
+                "platform": str(t.get("platform") or "").strip(),
+                "is_core": bool(t.get("is_core", False)),
+                "proactive_authorized": auth,
+                "auth_status": str(
+                    t.get("auth_status") or ("authorized" if auth else "proactive_denied")
+                ),
+            }
+
+        invalid_configured_targets: list[dict[str, Any]] = []
+        if companion_connected and configured_ids:
+            for cid in configured_ids:
+                cand = by_id.get(cid) or by_umo.get(cid)
+                if cand is None:
+                    mid = redact_identifier(cid)
+                    invalid_configured_targets.append(
+                        {
+                            "id": cid,
+                            "id_masked": mid,
+                            "label": mid,
+                            "reason": "not_in_candidates",
+                        }
+                    )
+                elif not bool(cand.get("proactive_authorized", True)):
+                    mid = str(cand.get("id_masked") or redact_identifier(cid))
+                    lbl = str(cand.get("label") or mid).strip() or mid
+                    invalid_configured_targets.append(
+                        {
+                            "id": cid,
+                            "id_masked": mid,
+                            "label": lbl,
+                            "reason": "proactive_denied",
+                        }
+                    )
+
+        effective_targets: list[dict[str, Any]] = []
+        if not prefer_pc or not companion_connected:
+            mode = "standalone_only"
+            status_reason = "standalone_only"
+        elif configured_ids:
+            mode = "explicit"
+            seen_eff: set[str] = set()
+            for cid in configured_ids:
+                cand = by_id.get(cid) or by_umo.get(cid)
+                if cand is not None and bool(cand.get("proactive_authorized", True)):
+                    eff_key = str(cand.get("id") or cid)
+                    if eff_key not in seen_eff:
+                        seen_eff.add(eff_key)
+                        effective_targets.append(_to_effective_item(cand))
+            if effective_targets:
+                status_reason = "ok"
+            elif not companion_targets:
+                status_reason = "no_candidates"
+            else:
+                status_reason = "no_authorized_target"
+        else:
+            mode = "auto_authorized"
+            auth_cands = [
+                (idx, t)
+                for idx, t in enumerate(companion_targets)
+                if bool(t.get("proactive_authorized", True))
+            ]
+            auth_cands.sort(key=lambda pair: (0 if bool(pair[1].get("is_core", False)) else 1, pair[0]))
+            effective_targets = [_to_effective_item(t) for _idx, t in auth_cands]
+            if effective_targets:
+                status_reason = "ok"
+            elif companion_targets:
+                status_reason = "no_authorized_target"
+            else:
+                status_reason = "no_candidates"
+
+        return {
+            "prefer_private_companion": prefer_pc,
+            "companion_connected": companion_connected,
+            "mode": mode,
+            "status_reason": status_reason,
+            "configured_ids": configured_ids,
+            "effective_targets": effective_targets,
+            "invalid_configured_targets": invalid_configured_targets,
+        }
 
     # ------------------------------------------------------------------
     # 2. GET /providers
@@ -2195,6 +2672,9 @@ class VideoWatchWebAPI:
         )
         configured_emb_id = str(cfg.get("memory", {}).get("embedding_provider_id") or "").strip()
         emb_info = await self._inspect_embedding_status(configured_embedding_id=configured_emb_id)
+        dec_cfg = cfg.get("decision", {}) if isinstance(cfg.get("decision"), Mapping) else {}
+        configured_decision_id = str(dec_cfg.get("provider_id") or "").strip()
+        dec_info = self._inspect_decision_status(configured_decision_id=configured_decision_id)
         return _ok(
             {
                 "chat_providers": chat_providers,
@@ -2208,6 +2688,12 @@ class VideoWatchWebAPI:
                 "embedding_providers": list(emb_info["items"]),
                 "active_embedding_provider_id": emb_info["active_id"],
                 "effective_embedding_provider_id": emb_info["effective_id"],
+                "decision_supported": dec_info["decision_supported"],
+                "decision_providers": list(dec_info["decision_providers"]),
+                "active_decision_provider_id": dec_info["active_decision_provider_id"],
+                "configured_decision_provider_id": dec_info["configured_decision_provider_id"],
+                "effective_decision_provider_id": dec_info["effective_decision_provider_id"],
+                "effective_decision_supports_multimodal": dec_info["effective_decision_supports_multimodal"],
             }
         )
 
@@ -2318,11 +2804,17 @@ class VideoWatchWebAPI:
             self._reset_bili_runtime_breakers()
             store = getattr(self.plugin, "store", None)
             if store is not None and callable(getattr(store, "reset_circuit", None)):
-                for ck in ("bilibili_auth_expired", "bilibili_rate_limit"):
+                for ck in ("bilibili_auth_expired", "bilibili_rate_limit", ACCOUNT_RISK_BREAKER_KEY):
                     try:
                         await store.reset_circuit(ck)
                     except Exception:
                         pass
+            bili_hub = getattr(self.plugin, "bili_risk_hub", None)
+            if bili_hub is not None and callable(getattr(bili_hub, "reset_all", None)):
+                try:
+                    await bili_hub.reset_all(clear_emergency_read_only=False)
+                except Exception:
+                    pass
             info = bili_auth.get_account_info() if callable(getattr(bili_auth, "get_account_info", None)) else None
             if info is not None:
                 payload["account"] = {
@@ -2334,6 +2826,21 @@ class VideoWatchWebAPI:
         elif status == "expired":
             self._bili_qr_sessions.pop(session_id, None)
         return _ok(payload)
+
+    async def api_room_media(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        body = await self._read_json_body()
+        result = self.plugin.room_media.dashboard(
+            body.get("action"),
+            body.get("selector"),
+            body.get("duration"),
+        )
+        if result is None:
+            return _err("登录账号或窗口已变更，请刷新后再选择。", code="room_access_changed")
+        return _ok(result)
 
     async def api_bili_logout(self) -> dict[str, Any]:
         self._require_operator()
@@ -2377,11 +2884,17 @@ class VideoWatchWebAPI:
             self._reset_bili_runtime_breakers()
             store = getattr(self.plugin, "store", None)
             if store is not None and callable(getattr(store, "reset_circuit", None)):
-                for ck in ("bilibili_auth_expired", "bilibili_rate_limit"):
+                for ck in ("bilibili_auth_expired", "bilibili_rate_limit", ACCOUNT_RISK_BREAKER_KEY):
                     try:
                         await store.reset_circuit(ck)
                     except Exception:
                         pass
+            bili_hub = getattr(self.plugin, "bili_risk_hub", None)
+            if bili_hub is not None and callable(getattr(bili_hub, "reset_all", None)):
+                try:
+                    await bili_hub.reset_all(clear_emergency_read_only=False)
+                except Exception:
+                    pass
             acct = res.get("account") if isinstance(res.get("account"), Mapping) else {}
             account_out = {
                 "uid": str(res.get("uid") or acct.get("uid") or ""),
@@ -2412,6 +2925,116 @@ class VideoWatchWebAPI:
     # 9, 10, 11, 12. Douyin QR Auth, Logout & Emergency Cookie Import
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _callable_accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+        """Return True iff `fn` accepts `kwarg` directly or via **kwargs."""
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        if kwarg in sig.parameters:
+            return True
+        return any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+
+    def _effective_douyin_headless(
+        self,
+        shared_browser: Any,
+        dy_snap: Mapping[str, Any] | None = None,
+    ) -> bool:
+        if isinstance(dy_snap, Mapping) and dy_snap.get("effective_headless") is not None:
+            return bool(dy_snap.get("effective_headless"))
+        if shared_browser is not None:
+            snap_fn = getattr(shared_browser, "status_snapshot", None)
+            if callable(snap_fn):
+                try:
+                    snap = snap_fn()
+                    if isinstance(snap, Mapping) and snap.get("effective_headless") is not None:
+                        return bool(snap.get("effective_headless"))
+                except Exception:
+                    pass
+            eff = getattr(shared_browser, "_effective_headless", None)
+            if eff is not None:
+                return bool(eff)
+        watch_cfg = getattr(self.plugin, "watch_config", None)
+        return bool(getattr(watch_cfg, "browser_headless", False))
+
+    def _is_douyin_dm_enabled(self) -> bool:
+        try:
+            info = self._inspect_platform_status("douyin", "douyin_main", "抖音私信")
+            return bool(info.get("enabled", False))
+        except Exception:
+            return False
+
+    async def _reset_douyin_auth_breakers(self, *, clear_memory_captcha: bool = True) -> None:
+        store = getattr(self.plugin, "store", None)
+        if store is not None and callable(getattr(store, "reset_circuit", None)):
+            for key in ("browser_captcha", "browser_login_wall"):
+                try:
+                    await store.reset_circuit(key)
+                except Exception as exc:
+                    logger.debug(
+                        "[%s] Failed resetting Douyin circuit %s: %s",
+                        PLUGIN_NAME,
+                        key,
+                        exc,
+                    )
+        if clear_memory_captcha:
+            shared_browser = getattr(self.plugin, "shared_browser", None)
+            clear_fn = getattr(shared_browser, "clear_captcha", None) if shared_browser is not None else None
+            if callable(clear_fn):
+                try:
+                    clear_fn()
+                except Exception as exc:
+                    logger.debug(
+                        "[%s] shared_browser.clear_captcha failed: %s",
+                        PLUGIN_NAME,
+                        exc,
+                    )
+
+    async def _safe_hydrate_douyin_dm(self, shared_browser: Any) -> tuple[str, bool]:
+        """Hydrate Douyin DM chat page ONLY when Douyin DM adapter is enabled; never swallow errors."""
+        if not self._is_douyin_dm_enabled():
+            return "", False
+        dm_client = getattr(self.plugin, "dm_client", None)
+        if dm_client is None:
+            return "", False
+        ensure_chat = getattr(dm_client, "ensure_chat_ready", None)
+        if not callable(ensure_chat):
+            return "", False
+        try:
+            await asyncio.wait_for(ensure_chat(), timeout=6.0)
+        except Exception as exc:
+            err_name = type(exc).__name__
+            is_captcha = (
+                "captcha" in err_name.lower()
+                or "captcha" in str(exc).lower()
+                or bool(getattr(shared_browser, "captcha_tripped", False))
+            )
+            logger.warning(
+                "[%s] Douyin DM ensure_chat_ready after login failed (%s, captcha=%s)",
+                PLUGIN_NAME,
+                err_name,
+                is_captcha,
+            )
+            if is_captcha:
+                return (
+                    "抖音登录已生效，但初始化抖音私信页时触发了平台安全验证，私信功能已暂停保护（不影响粘贴链接看片与热榜）。",
+                    True,
+                )
+            return (
+                f"抖音登录已生效，但抖音私信通道暂未就绪（{err_name}），不影响粘贴抖音链接看片与热榜。",
+                False,
+            )
+        if bool(getattr(shared_browser, "captcha_tripped", False)):
+            return (
+                "抖音登录已生效，但私信页触发了平台安全验证，私信功能已暂时保护暂停（不影响粘贴链接看片与热榜）。",
+                True,
+            )
+        return "", False
+
     async def api_douyin_qr_start(self) -> dict[str, Any]:
         self._require_operator()
         ensure = getattr(self.plugin, "_ensure_initialized", None)
@@ -2427,8 +3050,13 @@ class VideoWatchWebAPI:
         try:
             cap_bytes = getattr(shared_browser, "capture_login_qr_bytes", None)
             if callable(cap_bytes):
+                cap_coro = (
+                    cap_bytes(allow_manual_verify=True)
+                    if self._callable_accepts_kwarg(cap_bytes, "allow_manual_verify")
+                    else cap_bytes()
+                )
                 qr_bytes, login_res = await asyncio.wait_for(
-                    cap_bytes(),
+                    cap_coro,
                     timeout=DOUYIN_QR_START_TIMEOUT_S,
                 )
             else:
@@ -2439,8 +3067,14 @@ class VideoWatchWebAPI:
                 qr_base.mkdir(parents=True, exist_ok=True)
                 tmp_path = qr_base / f"vw_dy_qr_{uuid4().hex[:10]}.png"
                 try:
+                    cap_file = shared_browser.capture_login_qr
+                    cap_coro = (
+                        cap_file(tmp_path, allow_manual_verify=True)
+                        if self._callable_accepts_kwarg(cap_file, "allow_manual_verify")
+                        else cap_file(tmp_path)
+                    )
                     login_res = await asyncio.wait_for(
-                        shared_browser.capture_login_qr(tmp_path),
+                        cap_coro,
                         timeout=DOUYIN_QR_START_TIMEOUT_S,
                     )
                     if tmp_path.is_file():
@@ -2480,24 +3114,86 @@ class VideoWatchWebAPI:
                         "qr_data_uri": "",
                         "expires_in_s": 0,
                         "status": "captcha",
-                        "message": "抖音登录页触发安全验证，已中止保护（绝不绕过验证码）。请稍后重试或使用应急方式。",
+                        "effective_headless": self._effective_douyin_headless(shared_browser),
+                        "message": "抖音登录页触发安全验证，已中止保护（绝不绕过验证码）。请稍后重试或使用凭证导入。",
                     }
                 )
             return _err(f"获取抖音登录二维码失败：{exc}", code="douyin_qr_failed")
 
+        login_reason = str(getattr(login_res, "reason", "") or "").strip() if login_res is not None else ""
+        res_headless = getattr(login_res, "effective_headless", None) if login_res is not None else None
+        eff_headless = (
+            bool(res_headless)
+            if res_headless is not None
+            else self._effective_douyin_headless(shared_browser)
+        )
+
+        if login_reason == "manual_verify_required":
+            session_id = f"dy_{uuid4().hex[:16]}"
+            self._prune_qr_sessions(self._douyin_qr_sessions)
+            expires_at = time.time() + QR_SESSION_TTL_S
+            qr_url = str(getattr(login_res, "qr_url", "") or "").strip()
+            self._douyin_qr_sessions[session_id] = {
+                "qr_png_bytes": bytes(qr_bytes) if qr_bytes else b"",
+                "qr_url": qr_url,
+                "created_at": time.time(),
+                "expires_at": expires_at,
+                "manual_verify": True,
+            }
+            qr_uri = (
+                f"data:image/png;base64,{base64.b64encode(bytes(qr_bytes)).decode('ascii')}"
+                if qr_bytes
+                else ""
+            )
+            return _ok(
+                {
+                    "session_id": session_id,
+                    "qr_data_uri": qr_uri,
+                    "qr_url": qr_url,
+                    "expires_in_s": int(QR_SESSION_TTL_S),
+                    "status": "manual_verify_required",
+                    "effective_headless": False,
+                    "captcha_triggered": True,
+                    "message": "抖音浏览器窗口已弹出官方安全验证，请切到弹出的本机窗口手动完成验证并扫码登录，本页将自动检测登录状态（绝不自动绕过验证码）。",
+                }
+            )
+
+        if login_reason == "headless_captcha":
+            store = getattr(self.plugin, "store", None)
+            if store is not None:
+                await store.open_circuit(
+                    "browser_captcha",
+                    "headless_captcha",
+                    cooldown_seconds=self._captcha_cooldown_seconds(),
+                )
+            return _ok(
+                {
+                    "session_id": "",
+                    "qr_data_uri": "",
+                    "qr_url": "",
+                    "expires_in_s": 0,
+                    "status": "headless_captcha",
+                    "effective_headless": True,
+                    "captcha_triggered": True,
+                    "message": "当前运行在无头/服务器环境，抖音触发了官方图形验证且无法弹窗操作。请切换「凭证 / 文件导入」：在本机桌面浏览器登录抖音后复制 cURL 或导出完整凭证文件导入（或在桌面环境配置本机浏览器接管）。",
+                }
+            )
+
         if login_res is not None and getattr(login_res, "ok", False) and not qr_bytes:
+            await self._reset_douyin_auth_breakers()
             return _ok(
                 {
                     "session_id": "",
                     "qr_data_uri": "",
                     "expires_in_s": 0,
                     "status": "logged_in",
+                    "effective_headless": eff_headless,
                     "message": "抖音账号已处于登录状态，无需重复扫码",
                 }
             )
 
         if not qr_bytes:
-            reason = str(getattr(login_res, "reason", "") or "未能截取二维码画面")
+            reason = login_reason or "未能截取二维码画面"
             return _err(f"获取抖音登录二维码失败：{reason}", code="douyin_qr_empty")
 
         session_id = f"dy_{uuid4().hex[:16]}"
@@ -2509,6 +3205,7 @@ class VideoWatchWebAPI:
             "qr_url": qr_url,
             "created_at": time.time(),
             "expires_at": expires_at,
+            "manual_verify": False,
         }
         b64_png = base64.b64encode(bytes(qr_bytes)).decode("ascii")
         return _ok(
@@ -2518,6 +3215,7 @@ class VideoWatchWebAPI:
                 "qr_url": qr_url,
                 "expires_in_s": int(QR_SESSION_TTL_S),
                 "status": "waiting",
+                "effective_headless": eff_headless,
                 "message": "请使用抖音专用小号 App 扫描二维码",
             }
         )
@@ -2533,7 +3231,7 @@ class VideoWatchWebAPI:
         if shared_browser is None:
             return _err("抖音共享浏览器未初始化", code="browser_unavailable")
 
-        if getattr(shared_browser, "captcha_tripped", False):
+        if getattr(shared_browser, "captcha_tripped", False) and not sess.get("manual_verify"):
             self._douyin_qr_sessions.pop(session_id, None)
             return _ok({"status": "captcha", "message": "登录过程触发安全验证，已暂停保护"})
 
@@ -2546,11 +3244,44 @@ class VideoWatchWebAPI:
         try:
             poll_once = getattr(shared_browser, "poll_login_once", None)
             if callable(poll_once):
-                poll_res = await poll_once()
+                poll_res = (
+                    await poll_once(allow_manual_verify=True)
+                    if self._callable_accepts_kwarg(poll_once, "allow_manual_verify")
+                    else await poll_once()
+                )
                 logged = bool(getattr(poll_res, "ok", False))
-                if not logged and str(getattr(poll_res, "reason", "")) == "browser_closed":
+                poll_reason = str(getattr(poll_res, "reason", "") or "").strip()
+                if not logged and poll_reason == "browser_closed":
                     self._douyin_qr_sessions.pop(session_id, None)
                     return _ok({"status": "expired", "message": "登录窗口已关闭，请重新获取二维码"})
+                if not logged and poll_reason == "manual_verify_required":
+                    sess["manual_verify"] = True
+                    return _ok(
+                        {
+                            "status": "manual_verify_required",
+                            "session_id": session_id,
+                            "effective_headless": False,
+                            "captcha_triggered": True,
+                            "message": "抖音浏览器窗口已弹出官方安全验证，请在弹出的本机窗口手动完成验证并扫码登录，完成后本页会自动检测同步。",
+                        }
+                    )
+                if not logged and poll_reason == "headless_captcha":
+                    self._douyin_qr_sessions.pop(session_id, None)
+                    store = getattr(self.plugin, "store", None)
+                    if store is not None:
+                        await store.open_circuit(
+                            "browser_captcha",
+                            "headless_captcha",
+                            cooldown_seconds=self._captcha_cooldown_seconds(),
+                        )
+                    return _ok(
+                        {
+                            "status": "headless_captcha",
+                            "effective_headless": True,
+                            "captcha_triggered": True,
+                            "message": "当前运行在无头/服务器环境，抖音触发了官方图形验证且无法弹窗操作。请切换「凭证 / 文件导入」粘贴本机已登录浏览器的 cURL 或凭证文件。",
+                        }
+                    )
             else:
                 try:
                     logged = await shared_browser.check_login_session(launch_if_needed=False)
@@ -2577,12 +3308,13 @@ class VideoWatchWebAPI:
 
         if logged:
             self._douyin_qr_sessions.pop(session_id, None)
+            res_dm_warning = str(getattr(poll_res, "dm_warning", "") or "").strip()
+            res_captcha_triggered = bool(getattr(poll_res, "captcha_triggered", False))
+            await self._reset_douyin_auth_breakers(clear_memory_captcha=not res_captcha_triggered)
+            dm_warn_extra, dm_cap_extra = await self._safe_hydrate_douyin_dm(shared_browser)
+            dm_warning = res_dm_warning or dm_warn_extra
+            dm_captcha_triggered = bool(res_captcha_triggered or dm_cap_extra)
             dm_client = getattr(self.plugin, "dm_client", None)
-            if dm_client is not None:
-                try:
-                    await dm_client.ensure_chat_ready()
-                except Exception:
-                    pass
             dy_snap = (
                 shared_browser.status_snapshot()
                 if callable(getattr(shared_browser, "status_snapshot", None))
@@ -2610,10 +3342,14 @@ class VideoWatchWebAPI:
                 {
                     "status": "logged_in",
                     "message": "抖音扫码登录成功",
+                    "dm_warning": dm_warning,
+                    "captcha_triggered": dm_captcha_triggered,
                     "account": {"uid": uid, "nickname": nick, "avatar": avatar},
                 }
             )
 
+        if sess.get("manual_verify"):
+            sess["manual_verify"] = False
         return _ok({"status": "waiting", "message": "等待手机扫码并确认登录..."})
 
     async def api_douyin_logout(self) -> dict[str, Any]:
@@ -2667,14 +3403,22 @@ class VideoWatchWebAPI:
         if shared_browser is None:
             return _err("抖音共享浏览器未初始化", code="browser_unavailable")
 
+        dy_dm_enabled = self._is_douyin_dm_enabled()
+        import_fn = shared_browser.import_cookies
         try:
-            res = await shared_browser.import_cookies(raw_cookie)
+            if self._callable_accepts_kwarg(import_fn, "hydrate_chat"):
+                res = await import_fn(raw_cookie, hydrate_chat=dy_dm_enabled)
+            else:
+                res = await import_fn(raw_cookie)
         except Exception as exc:
             return _err(f"导入失败：{type(exc).__name__}", code="cookie_import_failed")
 
         ok = bool(getattr(res, "ok", False))
         reason = str(getattr(res, "reason", "") or "")
         if ok:
+            res_dm_warning = str(getattr(res, "dm_warning", "") or "").strip()
+            res_captcha_triggered = bool(getattr(res, "captcha_triggered", False))
+            await self._reset_douyin_auth_breakers(clear_memory_captcha=not res_captcha_triggered)
             dy_snap = (
                 shared_browser.status_snapshot()
                 if callable(getattr(shared_browser, "status_snapshot", None))
@@ -2705,6 +3449,8 @@ class VideoWatchWebAPI:
                         "ok": True,
                         "cached_offline": True,
                         "message": msg,
+                        "dm_warning": res_dm_warning,
+                        "captcha_triggered": res_captcha_triggered,
                         "account": {
                             "uid": uid,
                             "nickname": nick,
@@ -2714,13 +3460,13 @@ class VideoWatchWebAPI:
                     }
                 )
             dm_client = getattr(self.plugin, "dm_client", None)
-            if dm_client is not None:
-                ensure_chat = getattr(dm_client, "ensure_chat_ready", None)
-                if callable(ensure_chat):
-                    try:
-                        await asyncio.wait_for(ensure_chat(), timeout=6.0)
-                    except Exception:
-                        pass
+            dm_warn_extra, dm_cap_extra = (
+                await self._safe_hydrate_douyin_dm(shared_browser)
+                if dy_dm_enabled
+                else ("", False)
+            )
+            dm_warning = res_dm_warning or dm_warn_extra
+            captcha_triggered = bool(res_captcha_triggered or dm_cap_extra)
             dy_snap = (
                 shared_browser.status_snapshot()
                 if callable(getattr(shared_browser, "status_snapshot", None))
@@ -2760,6 +3506,8 @@ class VideoWatchWebAPI:
                 {
                     "ok": True,
                     "message": msg,
+                    "dm_warning": dm_warning,
+                    "captcha_triggered": captcha_triggered,
                     "account": {
                         "uid": uid,
                         "nickname": nick,
@@ -3052,11 +3800,16 @@ class VideoWatchWebAPI:
         # Bilibili DM adapter has been retired (all Bilibili sharing happens in QQ);
         # return an empty `bilibili` list for response-shape compatibility.
         companion_targets = self._list_companion_targets_rich()
+        companion_share_summary = self._build_companion_share_summary(
+            cfg=cfg,
+            companion_targets=companion_targets,
+        )
         return _ok(
             {
                 "douyin": douyin_list,
                 "bilibili": bili_list,
                 "companion_targets": companion_targets,
+                "companion_share_summary": companion_share_summary,
             }
         )
 
@@ -3405,7 +4158,38 @@ class VideoWatchWebAPI:
         if callable(ensure):
             await ensure()
         body = await self._read_json_body()
+        action = str(body.get("action") or "").strip().lower()
+
+        if action == "set_emergency_read_only":
+            cfg = self._build_full_config_view()
+            hub = self._get_or_init_bili_risk_hub(cfg)
+            if hub is None:
+                return _err("B 站风控治理模块尚未初始化", code="bili_risk_unavailable")
+            enabled = bool(body.get("enabled", False))
+            reason = str(body.get("reason") or "").strip()
+            triggered_by = str(body.get("triggered_by") or "manual").strip() or "manual"
+            ro_res = await hub.set_emergency_read_only(
+                enabled,
+                reason=reason,
+                triggered_by=triggered_by,
+            )
+            bili_risk = await self._build_bili_risk_snapshot(cfg)
+            msg = (
+                "已开启 B 站紧急只读模式（已暂停评论/私信/主动 @ 写操作，看片与读取不受影响）"
+                if enabled
+                else "已关闭 B 站紧急只读模式，恢复正常读写"
+            )
+            return _ok(
+                {
+                    "action": "set_emergency_read_only",
+                    **ro_res,
+                    "bili_risk": bili_risk,
+                },
+                message=msg,
+            )
+
         key = str(body.get("key") or "").strip()
+        clear_ro = bool(body.get("clear_emergency_read_only", False))
 
         store = getattr(self.plugin, "store", None)
         if store is not None:
@@ -3413,7 +4197,13 @@ class VideoWatchWebAPI:
                 await store.reset_circuit(key)
             else:
                 open_list = await store.list_open_circuits()
-                keys = {"browser_captcha", "browser_login_wall", "bilibili_rate_limit", "bilibili_auth_expired"}
+                keys = {
+                    "browser_captcha",
+                    "browser_login_wall",
+                    "bilibili_rate_limit",
+                    "bilibili_auth_expired",
+                    ACCOUNT_RISK_BREAKER_KEY,
+                }
                 for item in open_list:
                     if item.get("key"):
                         keys.add(str(item["key"]))
@@ -3427,6 +4217,9 @@ class VideoWatchWebAPI:
 
         if not key or "bili" in key:
             self._reset_bili_runtime_breakers()
+            hub = getattr(self.plugin, "bili_risk_hub", None)
+            if hub is not None and callable(getattr(hub, "reset_all", None)):
+                await hub.reset_all(clear_emergency_read_only=clear_ro)
 
         reset_all = getattr(self.plugin, "reset_all_runtime_breakers", None)
         if callable(reset_all) and (not key or "bili" in key or "captcha" in key or "browser" in key):
@@ -3434,7 +4227,8 @@ class VideoWatchWebAPI:
             if inspect.isawaitable(res):
                 await res
 
-        return _ok({"cleared": True}, message="已解除冷却保护")
+        bili_risk = await self._build_bili_risk_snapshot(self._build_full_config_view())
+        return _ok({"cleared": True, "bili_risk": bili_risk}, message="已解除冷却保护")
 
     # ------------------------------------------------------------------
     # 19. GET /history (+ v1.3.0 sort=recent|ranked)
@@ -3673,16 +4467,30 @@ class VideoWatchWebAPI:
         ttl_hours = _safe_int(mem_cfg.get("digest_refresh_ttl_hours", 168), 168, lo=0, hi=8760)
         ttl_seconds = (ttl_hours * 3600) if respect_ttl else 0
 
-        store = getattr(self.plugin, "store", None)
-        if store is None or not callable(getattr(store, "list_refresh_candidates", None)):
-            return _ok({"items": [], "count": 0, "min_age_days": min_age_days, "platform": platform})
-
-        items = await store.list_refresh_candidates(
-            min_age_days=min_age_days,
-            ttl_seconds=ttl_seconds,
-            platform=plat_filter,
-            limit=limit,
+        reactive = getattr(self.plugin, "reactive", None)
+        select_fn = (
+            getattr(reactive, "select_refresh_candidates", None)
+            if reactive is not None and callable(getattr(reactive, "select_refresh_candidates", None))
+            else None
         )
+        if callable(select_fn):
+            items = await select_fn(
+                min_age_days=min_age_days,
+                ttl_seconds=ttl_seconds,
+                platform=plat_filter,
+                limit=limit,
+            )
+        else:
+            store = getattr(self.plugin, "store", None)
+            if store is None or not callable(getattr(store, "list_refresh_candidates", None)):
+                return _ok({"items": [], "count": 0, "min_age_days": min_age_days, "platform": platform})
+
+            items = await store.list_refresh_candidates(
+                min_age_days=min_age_days,
+                ttl_seconds=ttl_seconds,
+                platform=plat_filter,
+                limit=limit,
+            )
         return _ok(
             {
                 "items": items,
@@ -4669,6 +5477,119 @@ class VideoWatchWebAPI:
             res = await res
         return self._normalize_comment_run_payload(res)
 
+    async def _recheck_comment_interaction_visibility(
+        self,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Re-verify one or up to 5 recent Bilibili `comment_interact` replies via `replied_comments`."""
+        store = getattr(self.plugin, "store", None)
+        get_fn = getattr(store, "get_comment_interaction", None) if store is not None else None
+        list_fn = getattr(store, "list_comment_interactions", None) if store is not None else None
+        if store is None or not callable(get_fn) or not callable(list_fn):
+            return _err("评论互动存储尚未初始化", code="store_unavailable")
+
+        verifier = getattr(self.plugin, "comment_verifier", None)
+        if verifier is None or not callable(getattr(verifier, "verify_interaction_now", None)):
+            bili_client = getattr(self.plugin, "bili_comment_client", None)
+            if bili_client is not None:
+                from ..providers.bilibili.comment_verify import CommentVisibilityVerifier
+
+                verifier = CommentVisibilityVerifier(bili_client, store=store)
+        if verifier is None or not callable(getattr(verifier, "verify_interaction_now", None)):
+            return _err("评论可见性核验模块尚未初始化", code="comment_verifier_unavailable")
+
+        raw_rpid = body.get("rpid")
+        has_rpid = raw_rpid is not None and str(raw_rpid).strip() != ""
+        targets: list[dict[str, Any]] = []
+
+        if has_rpid:
+            if isinstance(raw_rpid, bool):
+                return _err("参数 rpid 必须为正整数", code="invalid_argument")
+            try:
+                rpid_int = int(str(raw_rpid).strip())
+            except (TypeError, ValueError):
+                return _err("参数 rpid 必须为正整数", code="invalid_argument")
+            if rpid_int <= 0:
+                return _err("参数 rpid 必须为正整数", code="invalid_argument")
+            row = await get_fn(rpid_int, platform="bilibili")
+            if row is None:
+                return _err("未找到对应的 B 站评论互动记录", code="not_found")
+            if int(row.get("oid") or 0) <= 0:
+                return _err("该评论互动记录缺少 oid，无法重新核对", code="invalid_record")
+            targets = [row]
+        else:
+            recent = await list_fn(limit=30)
+            for r in recent or ():
+                if not isinstance(r, Mapping):
+                    continue
+                if str(r.get("decision") or "").strip().lower() != "reply":
+                    continue
+                if int(r.get("posted_rpid") or 0) <= 0 or int(r.get("oid") or 0) <= 0:
+                    continue
+                targets.append(dict(r))
+                if len(targets) >= 5:
+                    break
+
+        updated_rows: list[dict[str, Any]] = []
+        for row in targets:
+            src_rpid = int(row.get("rpid") or 0)
+            oid = int(row.get("oid") or 0)
+            posted_rpid = int(row.get("posted_rpid") or 0)
+            reply_type = int(row.get("reply_type") or 1)
+            root_rpid = int(row.get("root_rpid") or 0)
+            if posted_rpid > 0 and root_rpid <= 0 and posted_rpid != src_rpid:
+                root_rpid = src_rpid
+            bvid = str(row.get("bvid") or "").strip()
+            try:
+                verify_kwargs: dict[str, Any] = {
+                    "source_rpid": src_rpid,
+                    "oid": oid,
+                    "posted_rpid": posted_rpid,
+                    "reply_type": reply_type,
+                    "root_rpid": root_rpid,
+                    "bvid": bvid,
+                    "platform": "bilibili",
+                    "check_anonymous": True,
+                    "persist": True,
+                }
+                if self._callable_accepts_kwarg(
+                    verifier.verify_interaction_now, "notify_risk_hub"
+                ):
+                    verify_kwargs["notify_risk_hub"] = False
+                verify_res = await verifier.verify_interaction_now(**verify_kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Manual visibility recheck failed for rpid=%s: %s", src_rpid, exc)
+                verify_res = None
+
+            fresh = await get_fn(src_rpid, platform="bilibili")
+            if isinstance(fresh, Mapping):
+                updated_rows.append(dict(fresh))
+            else:
+                merged = dict(row)
+                if isinstance(verify_res, Mapping):
+                    merged["visibility_status"] = str(verify_res.get("visibility_status") or "")
+                    merged["remote_state"] = verify_res.get("remote_state")
+                    merged["visibility_checked_at"] = float(verify_res.get("visibility_checked_at") or 0.0)
+                    merged["visibility_detail"] = str(verify_res.get("visibility_detail") or "")
+                updated_rows.append(merged)
+
+        payload = {
+            "action": "recheck_visibility",
+            "checked_count": len(updated_rows),
+            "updated": updated_rows,
+            "interaction": updated_rows[0] if updated_rows else None,
+        }
+        if not updated_rows:
+            msg = "当前没有可复核的 B 站已回复评论记录"
+        elif len(updated_rows) == 1:
+            st = str(updated_rows[0].get("visibility_status") or "")
+            msg = f"已完成评论可见性重新核对（当前状态：{st or '待确认'}）"
+        else:
+            msg = f"已完成最近 {len(updated_rows)} 条 B 站回复的可见性批量复核"
+        return _ok(payload, message=msg)
+
     async def api_comment_interact_run(self) -> dict[str, Any]:
         self._require_operator()
         ensure = getattr(self.plugin, "_ensure_initialized", None)
@@ -4676,6 +5597,10 @@ class VideoWatchWebAPI:
             await ensure()
 
         body = await self._read_json_body()
+        action = str(body.get("action") or "").strip().lower()
+        if action == "recheck_visibility":
+            return await self._recheck_comment_interaction_visibility(body)
+
         respect_role_gate = bool(body.get("respect_role_gate", True))
         dry_run = bool(body.get("dry_run", False))
         platform = str(body.get("platform") or "bilibili").strip().lower()
@@ -4722,3 +5647,117 @@ class VideoWatchWebAPI:
                 payload["douyin"] = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
         msg = "已完成一次评论区巡检演练（未真实发送评论）" if dry_run else "已完成一次 B 站评论区 @ 互动巡检"
         return _ok(payload, message=msg)
+
+    # ------------------------------------------------------------------
+    # 43. GET /token-usage
+    # ------------------------------------------------------------------
+
+    async def _handle_token_usage(self) -> dict[str, Any]:
+        """Return structured token consumption analytics, trends, breakdowns, and recent history."""
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        period = self._query_param("period", "7d").strip().lower() or "7d"
+        if period not in ("today", "7d", "30d", "all", "date"):
+            period = "7d"
+        date = self._query_param("date", "").strip()
+        hour = self._query_param("hour", "").strip()
+        scene = self._query_param("scene", "").strip()
+        model = self._query_param("model", "").strip()
+        status = self._query_param("status", "all").strip().lower() or "all"
+        if status not in ("all", "ok", "error", "unconfirmed", "low_cache"):
+            status = "all"
+        q = self._query_param("q", "").strip()
+        limit = _safe_int(self._query_param("limit", "80"), 80, lo=10, hi=200)
+
+        wc = getattr(self.plugin, "watch_config", None)
+        soft_cap = getattr(wc, "daily_token_soft_cap", 120_000) if wc is not None else 120_000
+        hard_cap = getattr(wc, "daily_token_hard_cap", 250_000) if wc is not None else 250_000
+        try:
+            soft_cap = int(soft_cap)
+        except (TypeError, ValueError):
+            soft_cap = 120_000
+        try:
+            hard_cap = int(hard_cap)
+        except (TypeError, ValueError):
+            hard_cap = 250_000
+        budget = {"soft_cap": soft_cap, "hard_cap": hard_cap}
+
+        store = getattr(self.plugin, "store", None)
+        query_fn = getattr(store, "query_token_usage", None) if store is not None else None
+        if not callable(query_fn):
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            return _ok(
+                {
+                    "ok": True,
+                    "generated_at": now_iso,
+                    "period": period,
+                    "selected_date": date,
+                    "selected_hour": hour,
+                    "timezone": "Asia/Shanghai",
+                    "budget": {"today_tokens": 0, "soft_cap": soft_cap, "hard_cap": hard_cap},
+                    "summary": {
+                        "total_tokens": 0,
+                        "input_tokens": 0,
+                        "uncached_input_tokens": 0,
+                        "cached_input_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "total_calls": 0,
+                        "ok_calls": 0,
+                        "error_calls": 0,
+                        "reported_calls": 0,
+                        "unconfirmed_calls": 0,
+                        "non_token_calls": 0,
+                        "avg_tokens_per_call": 0.0,
+                        "avg_latency_ms": 0,
+                        "cache_reported_calls": 0,
+                        "cache_input_tokens": 0,
+                        "cache_hit_rate": None,
+                        "confirmed_rate": None,
+                    },
+                    "comparison": {
+                        "label": "",
+                        "prev_total_tokens": 0,
+                        "delta_tokens": 0,
+                        "delta_pct": None,
+                        "prev_total_calls": 0,
+                        "delta_calls": 0,
+                    },
+                    "daily": [],
+                    "hourly": [],
+                    "by_scene": [],
+                    "by_model": [],
+                    "recent": [],
+                    "filters": {"scenes": [], "models": []},
+                }
+            )
+
+        payload = await query_fn(
+            period=period,
+            date=date,
+            hour=hour,
+            scene=scene,
+            model=model,
+            status=status,
+            q=q,
+            limit=limit,
+            budget=budget,
+        )
+
+        usage_recorder = getattr(self.plugin, "usage_recorder", None)
+        refresh_fn = getattr(usage_recorder, "refresh_companion_summary", None)
+        if callable(refresh_fn):
+            try:
+                await refresh_fn()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("refresh_companion_summary inside /token-usage skipped: %s", exc)
+
+        return _ok(payload)
+
+    api_token_usage = _handle_token_usage

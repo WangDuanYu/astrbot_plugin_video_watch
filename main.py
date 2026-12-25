@@ -6,9 +6,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import json
 import math
 import re
 import time
+import types
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -46,12 +48,20 @@ if __package__:
         WatchResult,
     )
     from .video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
+    from .video_watch.companion.room_media import RoomMediaAccess
     from .video_watch.companion.cep_hub import CepMobileHubAdapter
     from .video_watch.companion.topic_digest import (
         TopicDigestConfig,
         TopicDigestSynthesizer,
     )
+    from .video_watch.decision_client import (
+        ALL_DECISION_SCENES,
+        OFF_PROVIDER_SENTINELS,
+        VALID_DECISION_SCENES,
+        AstrBotDecisionClient,
+    )
     from .video_watch.media import (
+        LocalMediaCache,
         VideoUnderstandingEngine,
         async_media_workdir,
         configure_ffmpeg_concurrency,
@@ -60,6 +70,7 @@ if __package__:
     )
     from .video_watch.media.embedding import embed_text_fail_open
     from .video_watch.models import (
+        DEFAULT_MAX_DOWNLOAD_MB,
         UNLIMITED_CAP,
         VALID_ANALYSIS_DEPTHS,
         AnalysisDepth,
@@ -68,6 +79,7 @@ if __package__:
         format_cap_display,
         is_unlimited_cap,
         make_media_key,
+        native_video_target_mb_to_bytes,
         parse_cap_int,
     )
     from .video_watch.provider_guard import host_chat_providers_ready
@@ -84,6 +96,7 @@ if __package__:
     )
     from .video_watch.providers.bilibili.comment_client import BilibiliCommentClient
     from .video_watch.providers.bilibili.comment_verify import CommentVisibilityVerifier
+    from .video_watch.providers.bilibili.risk_hub import BilibiliRiskHub
     from .video_watch.providers.douyin import (
         BrowserXhrTransport,
         DouyinDmClient,
@@ -99,7 +112,13 @@ if __package__:
         unbind_shared_runtime,
     )
     from .video_watch.store import WatchStore, migrate_legacy_douyin_data
+    from .video_watch.usage_tracker import (
+        TokenUsageRecorder,
+        get_active_usage_recorder,
+        set_active_usage_recorder,
+    )
     from .video_watch.url_parser import (
+        extract_card_title_from_event,
         extract_media_refs_from_event,
         extract_media_refs_from_text,
         is_valid_avid,
@@ -133,12 +152,20 @@ else:
         WatchResult,
     )
     from video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
+    from video_watch.companion.room_media import RoomMediaAccess
     from video_watch.companion.cep_hub import CepMobileHubAdapter
     from video_watch.companion.topic_digest import (
         TopicDigestConfig,
         TopicDigestSynthesizer,
     )
+    from video_watch.decision_client import (
+        ALL_DECISION_SCENES,
+        OFF_PROVIDER_SENTINELS,
+        VALID_DECISION_SCENES,
+        AstrBotDecisionClient,
+    )
     from video_watch.media import (
+        LocalMediaCache,
         VideoUnderstandingEngine,
         async_media_workdir,
         configure_ffmpeg_concurrency,
@@ -147,6 +174,7 @@ else:
     )
     from video_watch.media.embedding import embed_text_fail_open
     from video_watch.models import (
+        DEFAULT_MAX_DOWNLOAD_MB,
         UNLIMITED_CAP,
         VALID_ANALYSIS_DEPTHS,
         AnalysisDepth,
@@ -155,6 +183,7 @@ else:
         format_cap_display,
         is_unlimited_cap,
         make_media_key,
+        native_video_target_mb_to_bytes,
         parse_cap_int,
     )
     from video_watch.provider_guard import host_chat_providers_ready
@@ -171,6 +200,7 @@ else:
     )
     from video_watch.providers.bilibili.comment_client import BilibiliCommentClient
     from video_watch.providers.bilibili.comment_verify import CommentVisibilityVerifier
+    from video_watch.providers.bilibili.risk_hub import BilibiliRiskHub
     from video_watch.providers.douyin import (
         BrowserXhrTransport,
         DouyinDmClient,
@@ -186,7 +216,13 @@ else:
         unbind_shared_runtime,
     )
     from video_watch.store import WatchStore, migrate_legacy_douyin_data
+    from video_watch.usage_tracker import (
+        TokenUsageRecorder,
+        get_active_usage_recorder,
+        set_active_usage_recorder,
+    )
     from video_watch.url_parser import (
+        extract_card_title_from_event,
         extract_media_refs_from_event,
         extract_media_refs_from_text,
         is_valid_avid,
@@ -245,9 +281,95 @@ def _on_astrbot_loaded_hook() -> Any:
         return dec()
     return lambda fn: fn
 
+
+def _on_message_all_hook(*, priority: int = 300000) -> Any:
+    """Apply `@filter.event_message_type(EventMessageType.ALL, priority=...)` when exposed by AstrBot."""
+    dec = getattr(filter, "event_message_type", None)
+    msg_types = getattr(filter, "EventMessageType", None)
+    all_type = getattr(msg_types, "ALL", None) if msg_types is not None else None
+    if callable(dec) and all_type is not None:
+        return dec(all_type, priority=priority)
+    return lambda fn: fn
+
+
+def _make_plain_component(text: str) -> Any:
+    """Create a Plain message segment lazily compatible with both live AstrBot and test stubs."""
+    comp: Any = None
+    try:
+        from astrbot.api.message_components import Plain as _HostPlain
+
+        try:
+            comp = _HostPlain(text=text)
+        except TypeError:
+            comp = _HostPlain(text)
+    except Exception:
+        comp = None
+    if comp is None:
+        try:
+            comp = Plain(text=text)
+        except TypeError:
+            try:
+                comp = Plain(text)
+            except Exception:
+                comp = types.SimpleNamespace(type="Plain", text=text)
+        except Exception:
+            comp = types.SimpleNamespace(type="Plain", text=text)
+    if getattr(comp, "text", None) != text:
+        try:
+            setattr(comp, "text", text)
+        except Exception:
+            return types.SimpleNamespace(type="Plain", text=text)
+    return comp
+
+
+def _is_group_message_event(event: Any) -> bool:
+    is_private = getattr(event, "is_private_chat", None)
+    if callable(is_private):
+        try:
+            return not bool(is_private())
+        except Exception:
+            pass
+    get_gid = getattr(event, "get_group_id", None)
+    if callable(get_gid):
+        try:
+            gid = get_gid()
+            if gid:
+                return True
+        except Exception:
+            pass
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is not None and getattr(msg_obj, "group_id", None):
+        return True
+    umo = str(getattr(event, "unified_msg_origin", "") or "")
+    return "GroupMessage" in umo
+
+
+def _get_event_flag(event: Any, key: str) -> bool:
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            return bool(getter(key))
+        except Exception:
+            pass
+    return bool(getattr(event, key, False))
+
+
+def _set_event_flag(event: Any, key: str, value: bool) -> None:
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        try:
+            setter(key, value)
+            return
+        except Exception:
+            pass
+    try:
+        setattr(event, key, value)
+    except Exception:
+        pass
+
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.4.0"
+PLUGIN_VERSION = "1.5.4"
 
 
 def build_watch_config(
@@ -264,6 +386,7 @@ def build_watch_config(
     pro = cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
     rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
     mem = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
+    dec = cfg.get("decision") if isinstance(cfg.get("decision"), Mapping) else {}
     dy_dm = (
         cfg.get("douyin_dm")
         if isinstance(cfg.get("douyin_dm"), Mapping)
@@ -271,6 +394,7 @@ def build_watch_config(
     )
     pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
     net = cfg.get("network") if isinstance(cfg.get("network"), Mapping) else {}
+    bili_risk = cfg.get("bilibili_risk") if isinstance(cfg.get("bilibili_risk"), Mapping) else {}
 
     def _int(d: Mapping[str, Any], key: str, default: int, lo: int = 0) -> int:
         val = d.get(key, default)
@@ -300,7 +424,9 @@ def build_watch_config(
     comments_count = _int(ext, "comments_count", 8, lo=0) if fetch_comments else 0
     daily_watch_limit = parse_cap_int(pro.get("daily_watch_limit"), 20, min_positive=1)
     daily_share_limit = parse_cap_int(pro.get("daily_share_limit"), 5, min_positive=0)
-    max_video_mb = parse_cap_int(ext.get("max_video_bytes_mb"), 25, min_positive=1)
+    max_video_mb = parse_cap_int(
+        ext.get("max_video_bytes_mb"), DEFAULT_MAX_DOWNLOAD_MB, min_positive=1
+    )
     max_duration_s = parse_cap_int(ext.get("max_duration_s"), 120, min_positive=10)
     cache_ttl_hours = _int(reac, "cache_ttl_hours", 24, lo=0)
     captcha_cooldown_min = _int(pol, "captcha_cooldown_minutes", 120, lo=1)
@@ -326,6 +452,9 @@ def build_watch_config(
         "native_video_max_duration_s": (
             float(UNLIMITED_CAP) if is_unlimited_cap(max_duration_s) else float(max_duration_s)
         ),
+        "native_video_target_bytes": native_video_target_mb_to_bytes(
+            und.get("native_video_target_mb")
+        ),
         "max_download_bytes": (
             UNLIMITED_CAP if is_unlimited_cap(max_video_mb) else max_video_mb * 1_000_000
         ),
@@ -348,6 +477,7 @@ def build_watch_config(
         "browser_headless": _bool(brw, "headless", False),
         "browser_background_window": _bool(brw, "background_window", True),
         "browser_channel": str(brw.get("channel") or "msedge").strip() or "msedge",
+        "browser_cdp_url": str(brw.get("cdp_url") or "").strip(),
         "browser_user_data_dir": str(data_dir / "browser_profile"),
         "browser_idle_close_s": float(_int(brw, "idle_close_seconds", 180, lo=15)),
         "browser_max_runs_before_restart": parse_cap_int(
@@ -427,7 +557,13 @@ def build_watch_config(
         # Domestic API proxy isolation
         "proxy_url": str(net.get("proxy_url") or "").strip(),
         "respect_env_proxy": _bool(net, "respect_env_proxy", False),
+        # Decision model (AstrBot ProviderType.DECISION)
+        "decision_provider_id": str(dec.get("provider_id") or "").strip(),
+        # Bilibili risk governance (P0/P1/P2)
+        "bilibili_risk": dict(bili_risk),
     }
+    if "enabled_scenes" in dec:
+        flat["decision_enabled_scenes"] = dec.get("enabled_scenes")
     return WatchConfig.from_mapping(flat)
 
 
@@ -495,6 +631,85 @@ def _is_event_private_chat(event: AstrMessageEvent) -> bool:
     if "friendmessage" in umo or "private" in umo:
         return True
     return callable(grp_fn)
+
+
+_NON_PRIVATE_UMO_MARKERS: tuple[str, ...] = (
+    "groupmessage",
+    "guildmessage",
+    "channelmessage",
+    ":group:",
+    ":guild:",
+    ":channel:",
+)
+_VALID_PROACTIVE_BROWSE_PLATFORMS: frozenset[str] = frozenset(
+    {"all", "douyin", "bilibili"}
+)
+_VALID_PROACTIVE_BROWSE_CHANNELS: frozenset[str] = frozenset(
+    {"all", "qq", "douyin", "bilibili", "none"}
+)
+_OWNER_TOOL_DENY_MESSAGES: dict[str, str] = {
+    "private_chat_required": "该操作仅限主人在私聊对话中触发，群聊或频道内不可执行。",
+    "not_authorized_owner": "该操作仅限已绑定的主人本人在私聊中触发。",
+    "owner_binding_required": "当前尚未配置或绑定主人私聊对象，仅管理员或已绑定主人可在私聊中触发。",
+}
+
+
+def _is_strict_private_chat(event: AstrMessageEvent) -> bool:
+    """Strict fail-closed private-chat check for owner-only LLM tools."""
+    grp_fn = getattr(event, "get_group_id", None)
+    if callable(grp_fn):
+        try:
+            if str(grp_fn() or "").strip():
+                return False
+        except Exception:
+            return False
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is not None and str(getattr(msg_obj, "group_id", "") or "").strip():
+        return False
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip().lower()
+    if any(marker in umo for marker in _NON_PRIVATE_UMO_MARKERS):
+        return False
+
+    priv_fn = getattr(event, "is_private_chat", None)
+    if callable(priv_fn):
+        try:
+            return bool(priv_fn())
+        except Exception:
+            return False
+    return (
+        ":friendmessage:" in umo
+        or ":privatemessage:" in umo
+        or ":private:" in umo
+    )
+
+
+def _extract_event_sender_id(event: AstrMessageEvent) -> str:
+    """Extract sender user_id defensively from an AstrMessageEvent."""
+    getter = getattr(event, "get_sender_id", None)
+    if callable(getter):
+        try:
+            val = str(getter() or "").strip()
+            if val:
+                return val
+        except Exception:
+            pass
+    msg_obj = getattr(event, "message_obj", None)
+    sender = getattr(msg_obj, "sender", None) if msg_obj is not None else None
+    if sender is not None:
+        val = str(getattr(sender, "user_id", "") or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _coerce_tool_bool(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on", "y")
+    return False
 
 
 _TS_COLON_RE = re.compile(r"^(\d{1,2})[:：](\d{1,2})(?:[:：](\d{1,2}))?$")
@@ -571,6 +786,7 @@ class VideoWatchPlugin(Star):
         )
 
         self.store: WatchStore | None = None
+        self.usage_recorder: TokenUsageRecorder | None = None
         # Douyin stack
         self.http_transport: HttpFastTransport | None = None
         self.shared_browser: SharedBrowserManager | None = None
@@ -578,16 +794,22 @@ class VideoWatchPlugin(Star):
         self.browser_transport: BrowserXhrTransport | None = None
         # Bilibili stack (100% pure HTTP for auth, HD video, AI subtitles, popular, search & comment @-interact; DM adapter retired)
         self.bili_auth: BilibiliAuthManager | None = None
+        self.bili_risk_hub: BilibiliRiskHub | None = None
         self.bili_http_client: BilibiliHttpClient | None = None
+        self._preview_client: BilibiliHttpClient | None = None
         self.bili_comment_client: BilibiliCommentClient | None = None
         self.comment_verifier: CommentVisibilityVerifier | None = None
         self.bili_dm_client: Any = None
+        self.bili_dm_adapter: Any = None
         self._bili_cookie_task: asyncio.Task[Any] | None = None
         self._bili_cookie_startup_delay_s: float = 3.0
         self._bili_cookie_check_interval_s: float = 21600.0
 
         self.understand_engine: VideoUnderstandingEngine | None = None
+        self.media_cache: LocalMediaCache | None = None
+        self.decision_client: AstrBotDecisionClient | None = None
         self.bridge: CompanionBridge = CompanionBridge(self.context, self.bridge_config)
+        self.room_media = RoomMediaAccess(self)
         self.role_gate: RoleBrowseGate | None = None
         self.topic_synthesizer: TopicDigestSynthesizer | None = None
         self.reactive: VideoWatchService | None = None
@@ -639,12 +861,106 @@ class VideoWatchPlugin(Star):
                 except Exception as exc:
                     logger.warning("[%s] Failed to reattach live douyin adapter: %s", PLUGIN_NAME, exc)
 
+    def _find_live_bili_dm_adapters(self) -> list[Any]:
+        """Collect any live Bilibili DM adapter instances without registering retired adapters."""
+        found: list[Any] = []
+        seen: set[int] = set()
+
+        def _add(inst: Any) -> None:
+            if inst is not None and id(inst) not in seen:
+                seen.add(id(inst))
+                found.append(inst)
+
+        _add(getattr(self, "bili_dm_adapter", None))
+
+        ctx = getattr(self, "context", None)
+        pm = getattr(ctx, "platform_manager", None) if ctx is not None else None
+        get_insts = getattr(pm, "get_insts", None) if pm is not None else None
+        if callable(get_insts):
+            try:
+                for inst in get_insts() or ():
+                    meta_fn = getattr(inst, "meta", None)
+                    meta = meta_fn() if callable(meta_fn) else None
+                    pname = str(getattr(meta, "name", "") or "").strip().lower()
+                    if pname == "bilibili" or type(inst).__name__ == "BilibiliPlatformAdapter":
+                        _add(inst)
+            except Exception:
+                pass
+
+        return found
+
+    async def _send_bili_risk_owner_alert(
+        self,
+        kind: str,
+        message: str,
+        meta: dict[str, Any],
+    ) -> None:
+        """Fail-open owner QQ alert for severe Bilibili risk governance events (zero secrets)."""
+        _ = (kind, meta)
+        text = str(message or "").strip()
+        if not text:
+            return
+        try:
+            target_umo = ""
+            web_api = getattr(self, "web_api", None)
+            resolver = getattr(web_api, "_resolve_owner_qq_umo", None) if web_api is not None else None
+            if callable(resolver):
+                target_umo = str(resolver() or "").strip()
+            if not target_umo and self.bridge is not None:
+                res_fn = getattr(self.bridge, "resolve_target_umos", None)
+                if callable(res_fn):
+                    umos = [str(u).strip() for u in (res_fn() or ()) if str(u).strip()]
+                    if umos:
+                        target_umo = umos[0]
+            if not target_umo:
+                return
+            send_fn = getattr(self.context, "send_message", None)
+            if not callable(send_fn):
+                return
+            chain = MessageChain([_make_plain_component(f"【B站风控提醒】{text}")])
+            res = send_fn(target_umo, chain)
+            if inspect.isawaitable(res):
+                await res
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("[%s] Bilibili risk owner alert skipped (fail-open): %s", PLUGIN_NAME, exc)
+
+    def _attach_bili_risk_hub(self) -> None:
+        """Attach the shared BilibiliRiskHub instance across all Bilibili transport & companion layers."""
+        hub = getattr(self, "bili_risk_hub", None)
+        if hub is None:
+            return
+        for attr in (
+            "bili_http_client",
+            "bili_comment_client",
+            "comment_verifier",
+            "bili_dm_client",
+            "role_gate",
+            "proactive",
+            "comment_interactor",
+        ):
+            comp = getattr(self, attr, None)
+            if comp is not None:
+                try:
+                    setattr(comp, "risk_hub", hub)
+                except Exception:
+                    pass
+        for adapter in self._find_live_bili_dm_adapters():
+            attach_fn = getattr(adapter, "attach_risk_hub", None)
+            if callable(attach_fn):
+                try:
+                    attach_fn(hub)
+                except Exception:
+                    pass
+
     def reset_all_runtime_breakers(self) -> dict[str, bool]:
         """Clear in-memory transport cooldowns and captcha flags across all providers."""
         cleared = {
             "douyin_browser_captcha": False,
             "bili_http_risk_gate": False,
             "bili_comment_cooldowns": False,
+            "bili_dm_rate_limit": False,
         }
         if self.shared_browser is not None:
             fn = getattr(self.shared_browser, "clear_captcha", None)
@@ -656,13 +972,17 @@ class VideoWatchPlugin(Star):
                     logger.debug("[%s] clear_captcha failed: %s", PLUGIN_NAME, exc)
         if self.bili_http_client is not None:
             risk_gate = getattr(self.bili_http_client, "risk_gate", None)
-            reset_fn = getattr(risk_gate, "reset", None) if risk_gate is not None else None
-            if callable(reset_fn):
+            clear_gate_fn = (
+                (getattr(risk_gate, "clear_all", None) or getattr(risk_gate, "reset", None))
+                if risk_gate is not None
+                else None
+            )
+            if callable(clear_gate_fn):
                 try:
-                    reset_fn()
+                    clear_gate_fn()
                     cleared["bili_http_risk_gate"] = True
                 except Exception as exc:
-                    logger.debug("[%s] bili_http_client.risk_gate.reset failed: %s", PLUGIN_NAME, exc)
+                    logger.debug("[%s] bili_http_client.risk_gate.clear_all failed: %s", PLUGIN_NAME, exc)
         if self.bili_comment_client is not None:
             clear_fn = getattr(self.bili_comment_client, "clear_cooldowns", None)
             if callable(clear_fn):
@@ -671,6 +991,14 @@ class VideoWatchPlugin(Star):
                     cleared["bili_comment_cooldowns"] = True
                 except Exception as exc:
                     logger.debug("[%s] bili_comment_client.clear_cooldowns failed: %s", PLUGIN_NAME, exc)
+        for adapter in self._find_live_bili_dm_adapters():
+            clear_dm = getattr(adapter, "clear_rate_limit", None)
+            if callable(clear_dm):
+                try:
+                    clear_dm()
+                    cleared["bili_dm_rate_limit"] = True
+                except Exception as exc:
+                    logger.debug("[%s] bili_dm_adapter.clear_rate_limit failed: %s", PLUGIN_NAME, exc)
         return cleared
 
     def clear_bilibili_adapter_breaker(self) -> None:
@@ -717,6 +1045,9 @@ class VideoWatchPlugin(Star):
                 context=getattr(self, "context", None),
                 shared_browser=shared_browser,
             )
+            dc = getattr(self, "decision_client", None)
+            if dc is not None and self.douyin_comment_interactor is not None:
+                setattr(self.douyin_comment_interactor, "decision_client", dc)
         except Exception as exc:
             logger.warning(
                 "[%s] Douyin comment interactor init skipped: %s: %s",
@@ -796,6 +1127,17 @@ class VideoWatchPlugin(Star):
         db_path = self.data_dir / "video_watch.sqlite3"
         self.store = WatchStore(db_path)
         await self.store.initialize()
+        self.usage_recorder = TokenUsageRecorder(self.store)
+        set_active_usage_recorder(self.usage_recorder)
+        try:
+            await self.store.prune_and_rollup_token_usage()
+            await self.usage_recorder.refresh_companion_summary()
+        except Exception as exc:
+            logger.debug(
+                "[%s] Startup token usage rollup/summary warm skipped: %s",
+                PLUGIN_NAME,
+                exc,
+            )
 
         # 1. Douyin stack (HTTP fast-path + ONE shared Patchright/Edge manager)
         self.http_transport = HttpFastTransport(self.watch_config)
@@ -822,22 +1164,52 @@ class VideoWatchPlugin(Star):
 
         # 2. Bilibili stack (100% pure HTTP for auth, HD video, AI subtitles, popular & search;
         #    Bilibili DM platform adapter retired in v1.1.0 so AstrBot never spawns bilibili_main)
+        self.bili_risk_hub = BilibiliRiskHub(
+            store=self.store,
+            config=self.watch_config,
+            alert_callback=self._send_bili_risk_owner_alert,
+        )
+        try:
+            await self.bili_risk_hub.load_persisted_state()
+        except Exception as exc:
+            logger.debug("[%s] Startup BilibiliRiskHub state restore skipped: %s", PLUGIN_NAME, exc)
         self.bili_auth = BilibiliAuthManager(self.data_dir, config=self.watch_config)
-        self.bili_http_client = BilibiliHttpClient(self.bili_auth, self.watch_config)
-        self.bili_comment_client = BilibiliCommentClient(self.bili_auth, self.watch_config)
+        self.bili_http_client = BilibiliHttpClient(
+            self.bili_auth,
+            self.watch_config,
+            risk_hub=self.bili_risk_hub,
+        )
+        self.bili_comment_client = BilibiliCommentClient(
+            self.bili_auth,
+            self.watch_config,
+            risk_hub=self.bili_risk_hub,
+        )
         self.bili_dm_client = None
         self._reattach_live_platform_adapters()
 
-        # 3. Unified multimodal engine, companion bridge, role gate, topic synthesizer, reactive, proactive & comment interactor
+        # 3. Unified multimodal engine, decision client, companion bridge, role gate, topic synthesizer, reactive, proactive & comment interactor
         self.comment_interact_config = CommentInteractConfig.from_plugin_config(self.config)
         self.topic_digest_config = TopicDigestConfig.from_plugin_config(self.config)
-        self.understand_engine = VideoUnderstandingEngine(self.context, self.watch_config)
-        self.bridge = CompanionBridge(self.context, self.bridge_config)
-        self.role_gate = RoleBrowseGate(
-            bridge=self.bridge,
-            context=self.context,
-            config=self.role_gate_config,
+        self.media_cache = LocalMediaCache(self.data_dir / "cache" / "media")
+        self.decision_client = AstrBotDecisionClient(self.context, self.watch_config)
+        self.understand_engine = VideoUnderstandingEngine(
+            self.context, self.watch_config, media_cache=self.media_cache
         )
+        self.bridge = CompanionBridge(self.context, self.bridge_config)
+        role_gate_kwargs: dict[str, Any] = {
+            "bridge": self.bridge,
+            "context": self.context,
+            "config": self.role_gate_config,
+        }
+        try:
+            _rg_params = inspect.signature(RoleBrowseGate.__init__).parameters
+            if "risk_hub" in _rg_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _rg_params.values()
+            ):
+                role_gate_kwargs["risk_hub"] = self.bili_risk_hub
+        except (TypeError, ValueError):
+            pass
+        self.role_gate = RoleBrowseGate(**role_gate_kwargs)
         self.topic_synthesizer = TopicDigestSynthesizer(
             self.store,
             self.context,
@@ -855,6 +1227,7 @@ class VideoWatchPlugin(Star):
             watch_config=self.watch_config,
             reactive_config=self.reactive_config,
             thumb_cache_dir=self.data_dir / "cache" / "thumbs",
+            media_cache=self.media_cache,
         )
         self.reactive.bridge = self.bridge  # type: ignore[attr-defined]
         self.reactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
@@ -862,41 +1235,70 @@ class VideoWatchPlugin(Star):
         self.comment_verifier = CommentVisibilityVerifier(
             self.bili_comment_client,
             store=self.store,
+            risk_hub=self.bili_risk_hub,
         )
-        self.proactive = ProactiveBrowseOrchestrator(
-            http_transport=self.http_transport,
-            browser_transport=self.browser_transport,
-            bili_http_client=self.bili_http_client,
-            watch_service=self.reactive,
-            bridge=self.bridge,
-            store=self.store,
-            watch_config=self.watch_config,
-            proactive_config=self.proactive_config,
-            dm_client=self.dm_client,
-            bili_dm_client=None,
-            bili_comment_client=self.bili_comment_client,
-            comment_verifier=self.comment_verifier,
-            role_gate=self.role_gate,
-        )
+        proactive_kwargs: dict[str, Any] = {
+            "http_transport": self.http_transport,
+            "browser_transport": self.browser_transport,
+            "bili_http_client": self.bili_http_client,
+            "watch_service": self.reactive,
+            "bridge": self.bridge,
+            "store": self.store,
+            "watch_config": self.watch_config,
+            "proactive_config": self.proactive_config,
+            "dm_client": self.dm_client,
+            "bili_dm_client": None,
+            "bili_comment_client": self.bili_comment_client,
+            "comment_verifier": self.comment_verifier,
+            "role_gate": self.role_gate,
+        }
+        try:
+            _pro_params = inspect.signature(ProactiveBrowseOrchestrator.__init__).parameters
+            if "risk_hub" in _pro_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _pro_params.values()
+            ):
+                proactive_kwargs["risk_hub"] = self.bili_risk_hub
+        except (TypeError, ValueError):
+            pass
+        self.proactive = ProactiveBrowseOrchestrator(**proactive_kwargs)
         self.proactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
 
-        self.comment_interactor = BilibiliCommentInteractor(
-            comment_client=self.bili_comment_client,
-            watch_service=self.reactive,
-            bridge=self.bridge,
-            role_gate=self.role_gate,
-            store=self.store,
-            config=self.comment_interact_config,
-            context=self.context,
-        )
+        interactor_kwargs: dict[str, Any] = {
+            "comment_client": self.bili_comment_client,
+            "watch_service": self.reactive,
+            "bridge": self.bridge,
+            "role_gate": self.role_gate,
+            "store": self.store,
+            "config": self.comment_interact_config,
+            "context": self.context,
+        }
+        try:
+            _ci_params = inspect.signature(BilibiliCommentInteractor.__init__).parameters
+            has_ci_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _ci_params.values()
+            )
+            if "comment_verifier" in _ci_params or has_ci_varkw:
+                interactor_kwargs["comment_verifier"] = self.comment_verifier
+            if "risk_hub" in _ci_params or has_ci_varkw:
+                interactor_kwargs["risk_hub"] = self.bili_risk_hub
+        except (TypeError, ValueError):
+            interactor_kwargs["comment_verifier"] = self.comment_verifier
+        self.comment_interactor = BilibiliCommentInteractor(**interactor_kwargs)
+        if getattr(self.comment_interactor, "comment_verifier", None) is None:
+            self.comment_interactor.comment_verifier = self.comment_verifier  # type: ignore[attr-defined]
         self._build_douyin_comment_stack()
+        self._attach_decision_client()
+        self._attach_bili_risk_hub()
 
         # 4. Mount built-in AstrBot Dashboard Web API
         self.web_api = VideoWatchWebAPI(self)
         mounted_routes = self.web_api.register()
+        # Mobile preview is public. Never derive it from the dashboard owner's login.
+        guest = BilibiliAuthManager(None, config=self.watch_config)
+        self._preview_client = BilibiliHttpClient(guest, self.watch_config)
         self.cep_hub = CepMobileHubAdapter(
             self.bridge,
-            bili_http_client=self.bili_http_client,
+            bili_http_client=self._preview_client,
             http_transport=self.http_transport,
             is_active=lambda: self.store is not None,
         )
@@ -926,12 +1328,34 @@ class VideoWatchPlugin(Star):
             self.proactive_config.douyin_share_mode,
         )
 
+    def _attach_decision_client(self) -> None:
+        """Attach the shared AstrBotDecisionClient instance onto all Stage-2 consumer components."""
+        dc = getattr(self, "decision_client", None)
+        if dc is None:
+            return
+        for attr in (
+            "role_gate",
+            "proactive",
+            "reactive",
+            "understand_engine",
+            "comment_interactor",
+            "douyin_comment_interactor",
+        ):
+            comp = getattr(self, attr, None)
+            if comp is not None:
+                setattr(comp, "decision_client", dc)
+
     async def apply_config_update(self) -> None:
         """Hot-apply config edits saved via Dashboard Web API without restarting AstrBot."""
         if self.data_dir is None:
             return
         prev_proxy = (
             (self.watch_config.proxy_url, self.watch_config.respect_env_proxy)
+            if self.watch_config is not None
+            else None
+        )
+        prev_cdp_url = (
+            str(self.watch_config.browser_cdp_url or "")
             if self.watch_config is not None
             else None
         )
@@ -949,6 +1373,10 @@ class VideoWatchPlugin(Star):
             self.watch_config.proxy_url,
             self.watch_config.respect_env_proxy,
         )
+        cdp_changed = prev_cdp_url is not None and prev_cdp_url != str(
+            self.watch_config.browser_cdp_url or ""
+        )
+        browser_endpoint_changed = proxy_changed or cdp_changed
         bili_pool_changed = prev_bili_pool is not None and prev_bili_pool != (
             self.watch_config.download_concurrency,
             self.watch_config.http_timeout_s,
@@ -979,6 +1407,12 @@ class VideoWatchPlugin(Star):
             )
         if self.understand_engine is not None:
             self.understand_engine.config = self.watch_config
+        dc = getattr(self, "decision_client", None)
+        if dc is not None:
+            dc.update_config(self.watch_config)
+        else:
+            self.decision_client = AstrBotDecisionClient(self.context, self.watch_config)
+        self._attach_decision_client()
         configure_ffmpeg_concurrency(self.watch_config.max_ffmpeg_concurrency)
         if self.http_transport is not None:
             self.http_transport.config = self.watch_config
@@ -986,15 +1420,24 @@ class VideoWatchPlugin(Star):
                 await self.http_transport.close()
         if self.browser_transport is not None:
             self.browser_transport.config = self.watch_config
-            if proxy_changed:
+            if browser_endpoint_changed:
                 try:
                     await self.browser_transport.close()
                 except Exception as exc:
                     logger.debug(
-                        "[%s] Error closing browser_transport after proxy change: %s",
+                        "[%s] Error closing browser_transport after proxy/CDP change: %s",
                         PLUGIN_NAME,
                         exc,
                     )
+        risk_hub = getattr(self, "bili_risk_hub", None)
+        if risk_hub is not None:
+            risk_hub.update_config(self.watch_config)
+        elif getattr(self, "store", None) is not None:
+            self.bili_risk_hub = BilibiliRiskHub(
+                store=self.store,
+                config=self.watch_config,
+                alert_callback=self._send_bili_risk_owner_alert,
+            )
         if self.bili_auth is not None:
             self.bili_auth.config = self.watch_config
             if proxy_changed:
@@ -1003,13 +1446,20 @@ class VideoWatchPlugin(Star):
             self.bili_http_client.config = self.watch_config
             if proxy_changed or bili_pool_changed:
                 await self.bili_http_client.close()
+        preview = getattr(self, "_preview_client", None)
+        if preview is not None:
+            preview.config = preview.auth.config = self.watch_config
+            if proxy_changed or bili_pool_changed:
+                await preview.close()
+                await preview.auth.close()
         if self.bili_comment_client is not None:
             self.bili_comment_client.config = self.watch_config
             if proxy_changed:
                 await self.bili_comment_client.close()
+        self._attach_bili_risk_hub()
         if self.shared_browser is not None:
             self.shared_browser.config = self.watch_config
-            if proxy_changed:
+            if browser_endpoint_changed:
                 recycle_fn = getattr(self.shared_browser, "recycle", None)
                 close_fn = getattr(self.shared_browser, "close", None)
                 try:
@@ -1019,13 +1469,13 @@ class VideoWatchPlugin(Star):
                         await close_fn()
                 except Exception as exc:
                     logger.debug(
-                        "[%s] Error recycling shared_browser after proxy change: %s",
+                        "[%s] Error recycling shared_browser after proxy/CDP change: %s",
                         PLUGIN_NAME,
                         exc,
                     )
             if self.dm_client is not None:
                 self.dm_client.config = self.watch_config
-                if proxy_changed:
+                if browser_endpoint_changed:
                     await self.dm_client.close()
                 bind_shared_runtime(
                     self.shared_browser,
@@ -1061,6 +1511,7 @@ class VideoWatchPlugin(Star):
 
     async def terminate(self) -> None:
         """Unregister Web API routes, stop proactive & comment loops, and close all transports & SQLite cleanly."""
+        self.room_media.close()
         cep_hub = getattr(self, "cep_hub", None)
         if cep_hub is not None:
             try:
@@ -1097,16 +1548,24 @@ class VideoWatchPlugin(Star):
 
         await self._stop_bili_cookie_refresh_loop()
 
+        if self.usage_recorder is not None:
+            if get_active_usage_recorder() is self.usage_recorder:
+                set_active_usage_recorder(None)
+            self.usage_recorder = None
+
         for label, obj in (
             ("Douyin comment client", getattr(self, "douyin_comment_client", None)),
             ("Douyin DM client", self.dm_client),
             ("Douyin browser transport", self.browser_transport),
             ("Douyin shared browser", self.shared_browser),
             ("Douyin HTTP transport", self.http_transport),
+            ("Public preview", getattr(self, "_preview_client", None)),
+            ("Public preview session", getattr(getattr(self, "_preview_client", None), "auth", None)),
             ("Bilibili comment verifier", self.comment_verifier),
             ("Bilibili comment client", self.bili_comment_client),
             ("Bilibili HTTP client", self.bili_http_client),
             ("Bilibili auth manager", self.bili_auth),
+            ("Local media cache", getattr(self, "media_cache", None)),
             ("SQLite store", self.store),
         ):
             if obj is not None and callable(getattr(obj, "close", None)):
@@ -1116,6 +1575,24 @@ class VideoWatchPlugin(Star):
                     logger.warning("[%s] Error closing %s: %s", PLUGIN_NAME, label, exc)
 
         logger.info("[%s] terminated cleanly", PLUGIN_NAME)
+
+    def get_token_usage_summary(self) -> dict[str, Any]:
+        """Read-only cross-plugin token usage snapshot (compatible with companion token_sources)."""
+        rec = getattr(self, "usage_recorder", None)
+        if rec is not None and callable(getattr(rec, "get_cached_companion_summary", None)):
+            return rec.get_cached_companion_summary()
+        return {
+            "available": False,
+            "display_name": "我会陪你刷视频",
+            "totals": {},
+            "by_provider": [],
+            "by_task": [],
+            "by_day": [],
+            "by_day_provider": {},
+            "by_day_task": {},
+            "by_hour": [],
+            "recent": [],
+        }
 
     async def _ensure_initialized(self) -> None:
         if self.reactive is None or self.store is None:
@@ -1168,6 +1645,145 @@ class VideoWatchPlugin(Star):
             "result": result,
         }
 
+    async def refresh_low_quality_digests(
+        self,
+        *,
+        min_age_days: int | None = None,
+        ttl_seconds: int | None = None,
+        platform: str | None = None,
+        max_refresh: int = 3,
+        reason: str = "background_refresh",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Prioritize and refresh aged low-quality digests via `reactive.refresh_low_quality_digests`."""
+        await self._ensure_initialized()
+        reactive_fn = getattr(self.reactive, "refresh_low_quality_digests", None)
+        if not callable(reactive_fn):
+            return {
+                "ok": False,
+                "dry_run": bool(dry_run),
+                "selected_count": 0,
+                "refreshed_count": 0,
+                "skipped_count": 0,
+                "failed_count": 0,
+                "items": [],
+                "reason": "refresh_unavailable",
+            }
+        eff_age = (
+            max(0, int(min_age_days))
+            if min_age_days is not None
+            else (
+                max(0, int(getattr(self.watch_config, "refresh_candidate_min_age_days", 7)))
+                if self.watch_config is not None
+                else 7
+            )
+        )
+        result = await reactive_fn(
+            min_age_days=eff_age,
+            ttl_seconds=ttl_seconds,
+            platform=platform,
+            max_refresh=max(1, int(max_refresh)),
+            reason=reason,
+            dry_run=bool(dry_run),
+        )
+        return dict(result) if isinstance(result, Mapping) else {"ok": bool(result), "items": []}
+
+    # ------------------------------------------------------------------
+    # Issue #38: Non-blocking Inbound Video Card Hydration (priority=300000)
+    # ------------------------------------------------------------------
+
+    def _reactive_card_hydration_flags(self) -> tuple[bool, bool, bool]:
+        """Return `(enabled, auto_inject_on_link, ignore_groups)` from live reactive/watch config."""
+        reac_cfg = getattr(self, "reactive_config", None)
+        watch_cfg = getattr(self, "watch_config", None)
+        watch_enabled = bool(getattr(watch_cfg, "enabled", True)) if watch_cfg is not None else True
+        if reac_cfg is not None:
+            return (
+                bool(watch_enabled and getattr(reac_cfg, "enable", True)),
+                bool(getattr(reac_cfg, "auto_inject_on_link", True)),
+                bool(getattr(reac_cfg, "ignore_groups", False)),
+            )
+        raw_cfg = getattr(self, "config", None)
+        reac = raw_cfg.get("reactive") if isinstance(raw_cfg, Mapping) else {}
+        reac_map = reac if isinstance(reac, Mapping) else {}
+        return (
+            bool(watch_enabled and reac_map.get("enable", True)),
+            bool(reac_map.get("auto_inject_on_link", True)),
+            bool(reac_map.get("ignore_groups", False)),
+        )
+
+    @_on_message_all_hook(priority=300000)
+    async def on_message_hydrate_video_card(
+        self,
+        event: AstrMessageEvent,
+    ) -> None:
+        """Hydrate pure QQ video share cards (empty `message_str`) so AstrBot & companion don't drop them.
+
+        Strictly non-blocking: never calls `stop_event()`, never triggers `request_llm()`,
+        never mutates `is_wake` / `is_at_or_wake_command`, and ignores non-video JSON cards.
+        """
+        if event is None:
+            return
+        enabled, auto_inject, ignore_groups = self._reactive_card_hydration_flags()
+        if not enabled or not auto_inject:
+            return
+        if ignore_groups and _is_group_message_event(event):
+            return
+        if str(getattr(event, "message_str", "") or "").strip():
+            return
+        if _get_event_flag(event, "_vw_card_hydrated"):
+            return
+
+        refs = extract_media_refs_from_event(event)
+        if not refs:
+            return
+
+        primary = refs[0]
+        primary_url = str(primary.raw_url or "").strip()
+        if not primary_url and primary.media_id:
+            if primary.platform == "bilibili":
+                primary_url = f"https://www.bilibili.com/video/{primary.media_id}"
+            else:
+                primary_url = f"https://www.douyin.com/video/{primary.media_id}"
+        if not primary_url:
+            return
+
+        raw_title = extract_card_title_from_event(event, max_chars=80) or str(
+            primary.title_hint or ""
+        ).strip()
+        clean_title = " ".join(raw_title.split()).strip()
+        if len(clean_title) > 80:
+            clean_title = clean_title[:79].rstrip() + "…"
+        hydrated_text = (
+            f"[分享视频卡片：{clean_title}] {primary_url}"
+            if clean_title
+            else f"[分享视频卡片] {primary_url}"
+        )
+
+        try:
+            event.message_str = hydrated_text
+        except Exception:
+            return
+
+        msg_obj = getattr(event, "message_obj", None)
+        if msg_obj is not None:
+            if hasattr(msg_obj, "message_str"):
+                try:
+                    msg_obj.message_str = hydrated_text
+                except Exception:
+                    pass
+            msg_list = getattr(msg_obj, "message", None)
+            if isinstance(msg_list, list):
+                msg_list.append(_make_plain_component(hydrated_text))
+
+        _set_event_flag(event, "_vw_card_hydrated", True)
+        logger.debug(
+            "[%s] Hydrated pure video share card (%s:%s) into event.message_str",
+            PLUGIN_NAME,
+            primary.platform,
+            primary.media_id or "shortlink",
+        )
+
     # ------------------------------------------------------------------
     # Reactive LLM Request Hook (priority=100000: after private_companion 250000)
     # ------------------------------------------------------------------
@@ -1187,7 +1803,7 @@ class VideoWatchPlugin(Star):
     # Unified LLM Tools
     # ------------------------------------------------------------------
 
-    def _build_watch_tool_result(
+    async def _build_watch_tool_result(
         self,
         event: AstrMessageEvent,
         result: WatchResult,
@@ -1215,7 +1831,7 @@ class VideoWatchPlugin(Star):
                 contents: list[Any] = [TextContent(type="text", text=text)]
                 for thumb in result.thumb_paths[: min(2, self.reactive_config.max_chat_keyframes)]:
                     try:
-                        raw = thumb.read_bytes()
+                        raw = await asyncio.to_thread(thumb.read_bytes)
                         if raw:
                             contents.append(
                                 ImageContent(
@@ -1278,7 +1894,7 @@ class VideoWatchPlugin(Star):
                 source_channel="llm_tool",
                 collect_thumbs=True,
             )
-            return self._build_watch_tool_result(event, result)
+            return await self._build_watch_tool_result(event, result)
         except Exception as exc:
             logger.warning("[%s] video_watch tool failed: %s", PLUGIN_NAME, exc)
             return f"观看该视频作品失败：{exc}"
@@ -1401,11 +2017,12 @@ class VideoWatchPlugin(Star):
             return
 
     def _headers(self) -> dict[str, str]:
-        """Return safe read-only Bilibili request headers (never exposes refresh_token)."""
+        """Legacy consumers are anonymous. Only the provider can use login headers."""
         auth = self.bili_auth
         if auth is None:
             return {}
-        return auth.get_media_headers(include_auth=True)
+        public = auth.get_media_headers(include_auth=False)
+        return {k: public[k] for k in ("User-Agent", "Referer", "Accept", "Accept-Language") if k in public}
 
     async def check_cookie(self, *, auto_refresh: bool = True) -> tuple[bool, str]:
         """Bilibili session health check facade with optional silent RSA-OAEP auto-refresh."""
@@ -1444,33 +2061,177 @@ class VideoWatchPlugin(Star):
         *,
         auto_refresh: bool = True,
     ) -> dict[str, str]:
-        """Public read-only Bilibili media header facade for ecosystem plugins (e.g. Companion Together).
+        """Keep the old signature without transferring credentials or triggering login refresh."""
+        return self._headers()
 
-        Ensures anti-412 buvid fingerprints, optionally performs silent RSA-OAEP cookie rotation
-        when Bilibili signals ``need_refresh=True``, and returns only whitelisted media headers
-        without exposing ``refresh_token`` or logging credentials.
+    def get_bilibili_room_binding(self, *, context: dict) -> dict | None:
+        return self.room_media.binding(context)
+
+    async def resolve_bilibili_room_playurl(
+        self, *, context: dict, binding_id: str, revision: int, params: dict
+    ) -> dict | None:
+        return await self.room_media.resolve(
+            context=context, binding_id=binding_id, revision=revision, params=params,
+        )
+
+    def laya_gate_status_snapshot(self) -> dict[str, Any]:
+        """Read-only duck-typed snapshot for ``private_companion`` Laya Control Center.
+
+        Strictly side-effect-free and secret-free; works even before full async boot.
         """
-        await self._ensure_initialized()
-        auth = self.bili_auth
-        if auth is None:
-            return {}
-        try:
-            await auth.ensure_buvid()
-        except Exception as exc:
-            logger.debug("Bilibili media headers buvid check skipped: %s", type(exc).__name__)
-        if auto_refresh and auth.is_logged_in():
-            try:
-                maybe_fn = getattr(auth, "maybe_auto_refresh", None)
-                if callable(maybe_fn):
-                    await maybe_fn(force_probe=False)
-                else:
-                    await auth.check_cookie_health(auto_refresh=True)
-            except Exception as exc:
-                logger.debug(
-                    "Bilibili media headers health/refresh check failed softly: %s",
-                    type(exc).__name__,
-                )
-        return auth.get_media_headers(include_auth=True)
+        raw_cfg = getattr(self, "config", None)
+        cfg_map = raw_cfg if isinstance(raw_cfg, Mapping) else {}
+        dec_cfg = cfg_map.get("decision") if isinstance(cfg_map.get("decision"), Mapping) else {}
+        rg_cfg = cfg_map.get("role_gate") if isinstance(cfg_map.get("role_gate"), Mapping) else {}
+
+        provider_id = str(dec_cfg.get("provider_id") or "").strip()
+        raw_scenes = dec_cfg.get("enabled_scenes")
+        if isinstance(raw_scenes, (list, tuple)):
+            seen: set[str] = set()
+            enabled_scenes: list[str] = []
+            for item in raw_scenes:
+                sc = str(item or "").strip().lower()
+                if sc in VALID_DECISION_SCENES and sc not in seen:
+                    seen.add(sc)
+                    enabled_scenes.append(sc)
+        else:
+            enabled_scenes = list(ALL_DECISION_SCENES)
+
+        dc = getattr(self, "decision_client", None)
+        if dc is not None and not provider_id:
+            provider_id = str(getattr(dc, "configured_provider_id", "") or "").strip()
+
+        explicitly_off = provider_id.lower() in OFF_PROVIDER_SENTINELS
+        effective_provider_id = ""
+        if explicitly_off:
+            provider_active = False
+        elif provider_id:
+            provider_active = True
+            effective_provider_id = provider_id
+        else:
+            provider_active = False
+            if dc is not None:
+                resolve_fn = getattr(dc, "resolve_provider", None)
+                inspect_fn = getattr(dc, "inspect_catalog", None)
+                if callable(resolve_fn):
+                    try:
+                        resolved = resolve_fn()
+                        if isinstance(resolved, tuple) and resolved:
+                            eff_id = str(resolved[0] or "").strip()
+                            eff_inst = resolved[1] if len(resolved) > 1 else None
+                            info = (
+                                resolved[2]
+                                if len(resolved) > 2 and isinstance(resolved[2], Mapping)
+                                else {}
+                            )
+                            if eff_id and (eff_inst is not None or bool(info.get("available", True))):
+                                effective_provider_id = eff_id
+                                provider_active = True
+                            elif bool(info.get("available")):
+                                effective_provider_id = str(
+                                    info.get("effective_decision_provider_id") or ""
+                                ).strip()
+                                provider_active = True
+                    except Exception:
+                        pass
+                if not provider_active and callable(inspect_fn):
+                    try:
+                        catalog = inspect_fn()
+                        if isinstance(catalog, Mapping):
+                            eff_id = str(
+                                catalog.get("effective_decision_provider_id") or ""
+                            ).strip()
+                            if bool(catalog.get("available")) or eff_id:
+                                effective_provider_id = eff_id
+                                provider_active = True
+                    except Exception:
+                        pass
+
+        gate_mode = str(rg_cfg.get("gate_mode") or "auto").strip().lower()
+        if gate_mode not in ("auto", "llm", "off"):
+            gate_mode = "auto"
+
+        return {
+            "detected": True,
+            "plugin_id": PLUGIN_NAME,
+            "source": "live_snapshot",
+            "decision_provider_id": provider_id,
+            "effective_decision_provider_id": effective_provider_id,
+            "decision_enabled_scenes": enabled_scenes,
+            "decision_available_scenes": list(ALL_DECISION_SCENES),
+            "decision_enabled": bool(provider_active and enabled_scenes),
+            "role_gate_mode": gate_mode,
+            "allow_silent_browse": bool(rg_cfg.get("allow_silent_browse", True)),
+            "browse_only_when_shareable": bool(rg_cfg.get("browse_only_when_shareable", False)),
+            "config_path": "decision.provider_id",
+            "deep_link": "?config_path=decision.provider_id",
+        }
+
+    async def update_laya_gate_settings(self, updates: Mapping[str, Any]) -> dict[str, Any]:
+        """Safely update decision / role_gate Laya settings and return fresh status snapshot."""
+        req = dict(updates or {})
+
+        dec_patch: dict[str, Any] = {}
+        rg_patch: dict[str, Any] = {}
+
+        if "decision_provider_id" in req or "provider_id" in req:
+            raw_pid = req.get("decision_provider_id", req.get("provider_id"))
+            dec_patch["provider_id"] = str(raw_pid or "").strip()
+
+        if "decision_enabled_scenes" in req or "enabled_scenes" in req:
+            raw_scenes = req.get("decision_enabled_scenes", req.get("enabled_scenes"))
+            if isinstance(raw_scenes, (list, tuple)):
+                seen: set[str] = set()
+                cleaned: list[str] = []
+                for item in raw_scenes:
+                    sc = str(item or "").strip().lower()
+                    if sc in VALID_DECISION_SCENES and sc not in seen:
+                        seen.add(sc)
+                        cleaned.append(sc)
+                dec_patch["enabled_scenes"] = cleaned
+
+        if "role_gate_mode" in req or "gate_mode" in req:
+            raw_mode = str(req.get("role_gate_mode", req.get("gate_mode")) or "").strip().lower()
+            if raw_mode in ("auto", "llm", "off"):
+                rg_patch["gate_mode"] = raw_mode
+
+        if "allow_silent_browse" in req and isinstance(req["allow_silent_browse"], bool):
+            rg_patch["allow_silent_browse"] = req["allow_silent_browse"]
+
+        if "browse_only_when_shareable" in req and isinstance(req["browse_only_when_shareable"], bool):
+            rg_patch["browse_only_when_shareable"] = req["browse_only_when_shareable"]
+
+        patch: dict[str, dict[str, Any]] = {}
+        if dec_patch:
+            patch["decision"] = dec_patch
+        if rg_patch:
+            patch["role_gate"] = rg_patch
+
+        if patch:
+            web_api = getattr(self, "web_api", None)
+            apply_patch = getattr(web_api, "_apply_config_patch", None) if web_api is not None else None
+            if callable(apply_patch):
+                await apply_patch(patch)
+            else:
+                target_cfg = getattr(self, "config", None)
+                if not isinstance(target_cfg, Mapping):
+                    target_cfg = {}
+                    self.config = target_cfg
+                for sec_name, sec_clean in patch.items():
+                    existing = target_cfg.get(sec_name)
+                    if not isinstance(existing, dict):
+                        existing = {}
+                        target_cfg[sec_name] = existing
+                    existing.update(sec_clean)
+                saver = getattr(target_cfg, "save_config", None)
+                if callable(saver):
+                    await asyncio.to_thread(saver)
+                reloader = getattr(self, "apply_config_update", None)
+                if callable(reloader):
+                    res = reloader()
+                    if inspect.isawaitable(res):
+                        await res
+        return self.laya_gate_status_snapshot()
 
     @filter.llm_tool(name="rewatch_video_segment")
     async def rewatch_video_segment(
@@ -1613,22 +2374,27 @@ class VideoWatchPlugin(Star):
         if media.media_type == "note":
             return "该作品是图文动态而非视频，无法按时间片段回看。"
 
-        async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
-            video_dst = workdir / f"rewatch_{platform}_{media.media_id}.mp4"
-            try:
-                video_path = await provider.download_video(
-                    media,
-                    video_dst,
-                    max_bytes=max(self.watch_config.max_download_bytes, 40_000_000),
-                    prefer_lowbr=self.watch_config.prefer_lowbr,
-                )
-            except Exception as exc:
-                logger.warning("[%s] rewatch_video_segment download failed: %s", PLUGIN_NAME, exc)
-                return f"下载视频流失败，无法回看 {s_sec}s-{e_sec}s 片段：{exc}"
+        media_cache = getattr(self, "media_cache", None)
+        cache_mkey = (
+            make_media_key(
+                media.platform,
+                media.media_id,
+                page=max(1, int(getattr(media, "page_num", 1) or 1)),
+            )
+            if media.media_id
+            else media.media_key
+        )
+        rewatch_max_bytes = (
+            -1
+            if self.watch_config.max_download_bytes <= 0
+            else max(self.watch_config.max_download_bytes, 40_000_000)
+        )
 
+        cached_video = media_cache.get(cache_mkey) if media_cache is not None else None
+        if cached_video is not None:
             try:
                 res = await self.understand_engine.inspect_video_segment(
-                    video_path,
+                    cached_video,
                     media,
                     start_s=s_sec,
                     end_s=e_sec,
@@ -1637,6 +2403,41 @@ class VideoWatchPlugin(Star):
             except Exception as exc:
                 logger.warning("[%s] rewatch_video_segment inspect failed: %s", PLUGIN_NAME, exc)
                 return f"片段精查失败：{exc}"
+        else:
+            async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
+                async def _do_rewatch_download(target_dir: Path) -> Path:
+                    return await provider.download_video(
+                        media,
+                        target_dir / f"rewatch_{platform}_{media.media_id}.mp4",
+                        max_bytes=rewatch_max_bytes,
+                        prefer_lowbr=self.watch_config.prefer_lowbr,
+                    )
+
+                try:
+                    if media_cache is not None:
+                        video_path, _cache_hit = await media_cache.get_or_fetch(
+                            cache_mkey,
+                            _do_rewatch_download,
+                            suffix=".mp4",
+                            fallback_dir=workdir,
+                        )
+                    else:
+                        video_path = await _do_rewatch_download(workdir)
+                except Exception as exc:
+                    logger.warning("[%s] rewatch_video_segment download failed: %s", PLUGIN_NAME, exc)
+                    return f"下载视频流失败，无法回看 {s_sec}s-{e_sec}s 片段：{exc}"
+
+                try:
+                    res = await self.understand_engine.inspect_video_segment(
+                        video_path,
+                        media,
+                        start_s=s_sec,
+                        end_s=e_sec,
+                        question=q_text,
+                    )
+                except Exception as exc:
+                    logger.warning("[%s] rewatch_video_segment inspect failed: %s", PLUGIN_NAME, exc)
+                    return f"片段精查失败：{exc}"
 
         finding = str(res.get("finding") or "uncertain")
         evidence = str(res.get("evidence") or "").strip()
@@ -1917,6 +2718,245 @@ class VideoWatchPlugin(Star):
             sections.append("\n".join(t_lines))
 
         return "\n\n".join(sections)
+
+    def _verify_owner_tool_event(self, event: AstrMessageEvent) -> tuple[bool, str]:
+        """Verify that an owner-only LLM tool is invoked from the bound owner's private chat."""
+        is_private = _is_strict_private_chat(event)
+        sender_id = _extract_event_sender_id(event)
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        is_admin = _is_event_admin(event)
+        if not is_private:
+            return False, "private_chat_required"
+        if self.bridge is None:
+            return False, "bridge_not_initialized"
+        verify_fn = getattr(self.bridge, "verify_private_owner_access", None)
+        if not callable(verify_fn):
+            return False, "owner_verification_unavailable"
+        try:
+            allowed, reason = verify_fn(
+                sender_id=sender_id,
+                umo=umo,
+                is_private=is_private,
+                is_admin=is_admin,
+            )
+            return bool(allowed), str(reason or ("authorized" if allowed else "not_authorized_owner"))
+        except Exception as exc:
+            logger.warning("[%s] owner tool verification failed: %s", PLUGIN_NAME, exc)
+            return False, "owner_verification_error"
+
+    @staticmethod
+    def _format_owner_denied_json(reason: str) -> str:
+        clean_reason = str(reason or "not_authorized_owner").strip() or "not_authorized_owner"
+        msg = _OWNER_TOOL_DENY_MESSAGES.get(
+            clean_reason,
+            "权限校验未通过，该操作仅限绑定主人在私聊中执行。",
+        )
+        return json.dumps(
+            {
+                "ok": False,
+                "status": "denied",
+                "reason": clean_reason,
+                "message": msg,
+            },
+            ensure_ascii=False,
+        )
+
+    @filter.llm_tool(name="video_comment_at_owner")
+    async def video_comment_at_owner(
+        self,
+        event: AstrMessageEvent,
+        video: str = "",
+        recent_days: int = 1,
+        min_score: float = 0.0,
+        comment: str = "",
+        dry_run: bool = False,
+    ) -> str:
+        """从最近看过且喜欢的未分享 B 站视频中挑一条（或主人指定的已看 B 站视频），直接去 B 站评论区发表你的真实看法并真 @ 主人。仅限绑定主人的私聊对话中调用。
+
+        Args:
+            video(string): 可选，指定某条已看 B 站视频的 BV 号、链接、media_key 或标题关键词；留空则自动从最近看过且未分享的高分 B 站视频中挑选
+            recent_days(number): 自动挑片时的时间范围天数（1 到 30，默认 1 表示本地今天）
+            min_score(number): 最低喜好评分门槛（0 表示沿用插件配置门槛）
+            comment(string): 可选，直接指定要发在 B 站评论区的真实短评正文；留空则根据真实看片摘要自然生成
+            dry_run(boolean): 为 true 时仅试算挑片与拟发评论内容，不真正调用 B 站发评接口
+        """
+        try:
+            await self._ensure_initialized()
+        except Exception as exc:
+            logger.warning("[%s] video_comment_at_owner init failed: %s", PLUGIN_NAME, exc)
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "init_failed",
+                    "message": f"插件初始化失败：{exc}",
+                },
+                ensure_ascii=False,
+            )
+
+        allowed, deny_reason = self._verify_owner_tool_event(event)
+        if not allowed:
+            return self._format_owner_denied_json(deny_reason)
+
+        if self.proactive is None:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "proactive_not_initialized",
+                    "message": "主动刷片与分享模块尚未初始化。",
+                },
+                ensure_ascii=False,
+            )
+
+        cleaned_video = str(video or "").strip()
+        try:
+            days = max(1, min(30, int(float(recent_days))))
+        except (TypeError, ValueError):
+            days = 1
+        eff_min_score: float | None
+        try:
+            parsed_score = float(min_score)
+            eff_min_score = parsed_score if (math.isfinite(parsed_score) and parsed_score > 0.0) else None
+        except (TypeError, ValueError):
+            eff_min_score = None
+        cleaned_comment = str(comment or "").strip()
+        eff_dry_run = _coerce_tool_bool(dry_run)
+
+        try:
+            payload = await self.proactive.comment_at_owner_from_chat(
+                video=cleaned_video,
+                recent_days=days,
+                min_score=eff_min_score,
+                comment=cleaned_comment,
+                dry_run=eff_dry_run,
+                ignore_foreground_busy=True,
+            )
+            if isinstance(payload, Mapping):
+                return json.dumps(dict(payload), ensure_ascii=False)
+            return json.dumps(
+                {"ok": True, "status": "ok", "result": str(payload)},
+                ensure_ascii=False,
+            )
+        except Exception as exc:
+            logger.warning("[%s] video_comment_at_owner failed: %s", PLUGIN_NAME, exc)
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "tool_exception",
+                    "message": f"B 站评论区 @ 主人失败：{exc}",
+                },
+                ensure_ascii=False,
+            )
+
+    @filter.llm_tool(name="video_proactive_browse")
+    async def video_proactive_browse(
+        self,
+        event: AstrMessageEvent,
+        keyword: str = "",
+        platform: str = "all",
+        channel: str = "all",
+        dry_run: bool = False,
+    ) -> str:
+        """当主人在私聊里让你「去刷会儿视频 / 刷点喜欢的分享给我 / 去刷片并在 B 站评论区 @ 我」时立即调用，执行完整发现→看片→评分→按喜好门槛与角色门禁分享链路（支持 channel="none" 仅看片不分享，或 channel="bilibili" 仅走 B 站评论区 @）。仅限绑定主人的私聊对话中调用。
+
+        Args:
+            keyword(string): 可选，刷片主题或搜索关键词；留空则按角色兴趣与推荐流自然刷片
+            platform(string): 刷片平台范围，可选 all（双平台）、bilibili（仅 B 站）、douyin（仅抖音）
+            channel(string): 分享通道覆盖，可选 all（按配置）、qq（仅 QQ）、bilibili（仅 B 站/评论区 @）、douyin（仅抖音）、none（仅看片不外发分享）
+            dry_run(boolean): 为 true 时演练运行（完成候选筛选与看片评分，不真正外发分享到任何通道）
+        """
+        try:
+            await self._ensure_initialized()
+        except Exception as exc:
+            logger.warning("[%s] video_proactive_browse init failed: %s", PLUGIN_NAME, exc)
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "init_failed",
+                    "message": f"插件初始化失败：{exc}",
+                },
+                ensure_ascii=False,
+            )
+
+        allowed, deny_reason = self._verify_owner_tool_event(event)
+        if not allowed:
+            return self._format_owner_denied_json(deny_reason)
+
+        if self.proactive is None:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "proactive_not_initialized",
+                    "message": "主动刷片模块尚未初始化。",
+                },
+                ensure_ascii=False,
+            )
+
+        cleaned_kw = str(keyword or "").strip()
+        cleaned_platform = str(platform or "all").strip().lower() or "all"
+        if cleaned_platform not in _VALID_PROACTIVE_BROWSE_PLATFORMS:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "invalid_argument",
+                    "reason": "invalid_platform",
+                    "message": f"不支持的平台参数：{platform}（可选 all、bilibili、douyin）",
+                },
+                ensure_ascii=False,
+            )
+        cleaned_channel = str(channel or "all").strip().lower() or "all"
+        if cleaned_channel not in _VALID_PROACTIVE_BROWSE_CHANNELS:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "invalid_argument",
+                    "reason": "invalid_channel",
+                    "message": f"不支持的分享通道参数：{channel}（可选 all、qq、bilibili、douyin、none）",
+                },
+                ensure_ascii=False,
+            )
+        eff_dry_run = _coerce_tool_bool(dry_run)
+
+        try:
+            result = await self.proactive.run_once(
+                keyword=cleaned_kw,
+                platform_filter=cleaned_platform,  # type: ignore[arg-type]
+                channel_override=cleaned_channel,  # type: ignore[arg-type]
+                dry_run=eff_dry_run,
+                respect_min_gap=True,
+                fail_fast_if_busy=True,
+                bypass_browse_gate=True,
+                ignore_foreground_busy=True,
+                bypass_role_gate=False,
+                is_background=False,
+            )
+            to_tool_dict = getattr(result, "to_tool_dict", None)
+            if callable(to_tool_dict):
+                payload = dict(to_tool_dict())
+            elif callable(getattr(result, "to_dict", None)):
+                payload = dict(result.to_dict())
+            else:
+                payload = {"ok": True, "status": "ok", "summary": str(result)}
+            payload.setdefault("platform", cleaned_platform)
+            payload.setdefault("keyword", cleaned_kw)
+            payload.setdefault("channel", cleaned_channel)
+            payload.setdefault("dry_run", eff_dry_run)
+            return json.dumps(payload, ensure_ascii=False)
+        except Exception as exc:
+            logger.warning("[%s] video_proactive_browse failed: %s", PLUGIN_NAME, exc)
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "tool_exception",
+                    "message": f"主动刷片执行失败：{exc}",
+                },
+                ensure_ascii=False,
+            )
 
     # ------------------------------------------------------------------
     # Shared Diagnostics, Hot & Browse Formatting

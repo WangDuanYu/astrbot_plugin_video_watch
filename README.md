@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.4.0-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.4-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -32,7 +32,39 @@
 3. **控制台深度对齐 `private_companion` 的 6 套同款主题与大白话体验**
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
-   - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、6 个对话工具（含全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+   - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.4` 重点更新
+
+- **「一起看」B 站房内播放代理与 QQ 小程序 Ark 完整性校验（PR `#52` / Closes `#49`、PR `#53`）**：新增按私聊窗口 fail-closed 授权（2h / 24h / 长期，退登/换号/撤销即时失效）的 B 站「一起看」房内播放代理（Cookie 绝不出插件、仅白名单官方流域名、公共预览保持匿名，并联动 `ensure_buvid()` 与 `BilibiliRiskHub`）；B 站 QQ 小程序发送前新增 `com.tencent.miniapp_01` 结构完整性校验（放行合法 `scene=0`），残缺时自动降级短 MP4 或干净链接。
+- **控制台差量保存、对比度与并发加固（PR `#54`）**：Tab 05 支持差量保存与未保存离开提醒，历史记录防错序，视觉模型推荐收口单源口径，补齐 6 套主题 WCAG AA 对比度、移动端零溢出与脱离 `backdrop-filter` 的主题弹窗定位，并新增配置写锁与缩略图 I/O 离环。
+- **媒体下载预算降档、压制安全、OpenAI 视频协议自适应与 15 分钟回看缓存（PR `#55`–`#58`）**：支持按下载体积预算自动降档清晰度/DASH 回退与回看 `-1` 无上限修复；收紧 VBV 缓冲、新增 Pass-2 体积保险丝、Windows/POSIX 超时子进程树清理与纯 Gemini 路由 HEVC 零拷贝直通；OpenAI 兼容视频直传支持协议自适应与偏好缓存；新增 `understanding.native_video_target_mb` 三层体积上限、超限 B 站纯音轨+封面兜底与 `LocalMediaCache` 15 分钟回看缓存（带 `RLock` 线程安全与独立 `.staging` 取消隔离）。
+
+### `v1.5.3` 重点更新
+
+- **统一 B 站风控治理中枢（`BilibiliRiskHub`）与紧急只读保护**：构建跨模块共享账号冷却总线（SQLite 持久化 + 10s 突发合并窗防连环升档 + `-509`/`412`/`-412`/`-352`/`12015`/`-101` 阶梯退避）；新增全链路持久化「紧急只读模式」（冻结评论 / 私信 / 主动 `@` 写操作，保留看片与读取），支持连续 `state=17` 仅自己可见或命中 `12015` 验证码时自动暂停发评并去重私聊告警主人。
+- **自适应轮询、请求归因与全局原子写预算**：评论互动与私信轮询引入 8 档自适应下限梯子（撞限流自动升档、连续 6 小时平稳缓降）；内置近 5 分钟 Top-8 接口请求环形归因日志；落地 SQLite 事务级全局写动作双桶预算（每分钟 + 每日上限，支持 `-1` 无上限，确认失败才退额、结果不明不退额防超发）；并修复一键解除熔断漏清私信适配器冷却问题。
+- **出站内容防线、独立模式作息与代理/会话加固**：发评前自动剥离裸外链、拦截纯标点及近 24h 2-gram Dice 高重复文案，限制非主人单视频/单用户短时频次，并为主动 `@` 主人补齐 T+0 `state=17` 判别与 30 分钟冷却；新增独立模式本地作息静默时段、显式代理故障禁静默降级直连（凭据全脱敏）、`b_nut` 持久化、`Chrome/136` 会话头与读请求微抖动，以及总览「B 站风控治理与只读保护」卡片和高级 B 站 5 项风控配置。
+
+### `v1.5.2` 重点更新
+
+- **B 站评论区阿瓦隆 `state=17` 发前预检与双视角可见性核验（Issue `#51`）**：评论互动看片前先核查原评论状态（提前跳过已删除 / 仅自己可见目标，省看片 Token 且不扣回复额度）；`replied_comments` 幂等扩展 7 列记录 `posted_rpid`/`root_rpid`/`visibility_status`/`remote_state`（零串扰 `comment_verifications` 分享配额）；支持发后 T+0 拦截虚报回写及 `/x/v2/reply/reply` 顶层与楼中楼隔离游客双视角 CP1/CP2 异步回检。
+- **请求加固与控制台一键重新核对可见性**：`POST /x/v2/reply/add` 补齐精确视频页 `Referer` 并将错误码 `12006` 纳入永久跳过；控制台评论互动区新增诚实可见性状态徽标与单条/批量一键重新核对可见性按钮（严格兼容历史 `posted_rpid=0` 记录零污染）。
+
+### `v1.5.1` 重点更新
+
+- **插件内「06 用量统计」Token 消耗页与 21 处全链实报计量**：新增 `GET /token-usage` 接口与 6 套主题自适应纯 SVG/CSS 用量看板，覆盖全部 21 处模型调用点（视觉理解、品味复评、角色门禁、挑片、评论互动、主题汇总及决策/语音/向量辅助计量），支持独立缓存命中率、思考 Token 拆列、按日/小时下钻与防公式注入 CSV 导出，同时提供同步非阻塞摘要供 `private_companion` 跨插件聚合。
+- **抖音风控止血、桌面人工验证与本机回环 CDP 接管**：消除验证码误报与熔断死锁（TTL 自动到期/重开清零/导入清持久化熔断），桌面端触发验证保持可见窗口供人工完成验证、无头端明确提示凭据导入；新增仅限本机回环的外部浏览器 `browser.cdp_url` 接管（严格 SSRF/路径穿越校验，严守零自动绕过验证码与不关闭用户标签页红线）。
+- **B 站评论 `@` 并发锁与门禁节拍收口（PR `#48` / Issue `#50`）**：落地 `_run_lock -> _comment_at_lock` 严格单向串行与发评释锁前即时落库、`channel="bilibili"` 禁用通道快失败与平台过滤待看原子租约；优化 `RoleBrowseGate` 零上限提示词清洗、Tier-1 脱敏诊断日志与缓存分键，并彻底隔离后台定时复检与手动/对话/演练刷片。
+
+### `v1.5.0` 重点更新
+
+- **直连 AstrBot 决策模型（6 场景 + 自动分片与分场景熔断）**：将角色状态门禁、自主挑片、品味评估与评论互动等 6 大判断场景接入宿主决策模型通道，支持 SystemOne `<=16` 题自动分片、单题兜底恢复、分场景独立熔断与看前只读冷却预检。
+- **对话触发主动刷片与 B 站评论区 `@` 主人（仅主人私聊安全工具）**：新增 `video_proactive_browse`（私聊内直接驱动发现 → 看片 → 评分 → 按门禁与喜好门槛分享，支持 `channel="none"` 仅看不发）与 `video_comment_at_owner`（从近期已看高分未分享 B 站视频择优或指定已看视频在评论区真 `@` 主人），内置 fail-closed 私聊主人鉴权；`RoleBrowseGate` 明确区分陪伴插件 24h 主动联系预算与视频插件今日分享上限。
+- **纯 QQ 小程序/视频卡片自动识别与小程序优先三级分享**：无需附带纯文本链接即可自动解析 QQ 聊天中的 B 站/抖音小程序、JSON 与 XML 转发卡片并触发观看理解；新增 B 站 → QQ 小程序优先三级降级策略，按「小程序卡片 → 短小 H.264 MP4 → 纯净链接」智能发送。
+- **CEP v1「一起看」协议适配与控制台分享目标可视化多选**：接入 CEP v1 扩展协议，并在控制台提供分享目标可视化多选、严格非私聊/群聊隔离与权限守卫，杜绝误发群聊或越权推送。
+- **B 站 0-RTT Range 并发下载与 Tier-3.5 字幕弹幕兜底**：B 站媒体下载升级 0-RTT Range 分段并发拉取，在无画面或下载受限时通过 Tier-3.5 官方字幕 + 提纯弹幕兜底理解；多模态理解新增 Tier-1 预算护栏与 `24 MiB` Base64 内联体量上限防网关超限。
+- **全链路边界与稳定性加固**：补齐多 P 视频 `:pN` 键隔离与跨分 P 去重、B 站评论超时待对账防重复发评、SQLite 0 行写事务无条件提交释锁、异步 `_inflight` 任务回收，以及抖音评论区真实点击交互与 CDP 回环自动重连。
 
 ### `v1.4.0` 重点更新
 
@@ -155,6 +187,8 @@
 | `rewatch_video_segment(target, start_s, end_s, question)` | 回看并精查视频指定时间片段（单次最多 180 秒） |
 | `save_to_watchlist(target, note="")` | 将对方安利的视频、BV 号、UP 主或主题存入待看备忘录（支持可配置 TTL / 永不过期） |
 | `search_watched(query, platform="all", top_k=5)` | 从本地长期观看记忆（FTS5 全文 + 可选向量 + 跨视频主题整理）中检索以前看过的视频 |
+| `video_comment_at_owner(video="", recent_days=1, min_score=0, comment="", dry_run=False)` | [主人私聊] 从最近看过且喜欢的未分享 B 站视频中自动挑片（或指定已看视频），直接去 B 站评论区发表真实感想并真 `@` 主人 |
+| `video_proactive_browse(keyword="", platform="all", channel="all", dry_run=False)` | [主人私聊] 执行完整自主刷片（发现 → 看片 → 评分 → 按喜好门槛与角色门禁分享；支持 `channel="none"` 仅看不发或 `channel="bilibili"` 仅走 B 站评论区 `@`） |
 
 > 注：双平台全链路自检可通过 `/video selftest` 指令或 WebUI 仪表盘「一键全链路自检」按钮随时运行，不占用常驻对话工具配额。
 
