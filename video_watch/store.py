@@ -19,6 +19,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import aiosqlite
+from astrbot.api import logger
 
 from .models import (
     VALID_PLATFORMS,
@@ -362,6 +363,10 @@ CREATE TABLE IF NOT EXISTS comment_verifications (
     anon_found INTEGER NOT NULL DEFAULT 0,
     auth_found INTEGER NOT NULL DEFAULT 0,
     note TEXT NOT NULL DEFAULT '',
+    media_key TEXT NOT NULL DEFAULT '',
+    sole_share INTEGER NOT NULL DEFAULT 0,
+    share_date TEXT NOT NULL DEFAULT '',
+    rolled_back INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -530,6 +535,13 @@ _REPLIED_COMMENTS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("remote_state", "INTEGER"),
     ("visibility_checked_at", "REAL NOT NULL DEFAULT 0.0"),
     ("visibility_detail", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_COMMENT_VERIFICATIONS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("media_key", "TEXT NOT NULL DEFAULT ''"),
+    ("sole_share", "INTEGER NOT NULL DEFAULT 0"),
+    ("share_date", "TEXT NOT NULL DEFAULT ''"),
+    ("rolled_back", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 CONTENT_HASH_COLLISION_SQL = """
@@ -1180,6 +1192,7 @@ class WatchStore:
             ("watchlist", _WATCHLIST_MIGRATION_COLUMNS),
             ("watch_taste", _WATCH_TASTE_MIGRATION_COLUMNS),
             ("replied_comments", _REPLIED_COMMENTS_MIGRATION_COLUMNS),
+            ("comment_verifications", _COMMENT_VERIFICATIONS_MIGRATION_COLUMNS),
         )
         for table_name, col_defs in table_specs:
             async with conn.execute(f"PRAGMA table_info({table_name})") as cur:
@@ -1227,6 +1240,154 @@ class WatchStore:
                 (imp, str(r["media_key"])),
             ):
                 pass
+
+        # Idempotent self-healing for legacy duplicated token_usage model_key rows (Issue #64)
+        await self._heal_token_usage_model_keys_locked(conn)
+
+    async def _heal_token_usage_model_keys_locked(
+        self, conn: aiosqlite.Connection
+    ) -> dict[str, int]:
+        """Idempotently normalize legacy duplicated `model_key` rows in usage tables (Issue #64).
+
+        Must be called while holding `self._lock` (invoked during `initialize()`).
+        - Updates `token_usage_events.model_key` in place when `split_model_identity(provider_name, model_name)[0]`
+          differs from the stored `model_key`.
+        - Atomically merges colliding `token_usage_daily_rollups` rows via `INSERT ... ON CONFLICT DO UPDATE`
+          and deletes the stale dirty key row without losing tokens or double-counting calls.
+        """
+        healed_events = 0
+        healed_rollups = 0
+
+        # 1. Heal hot detail rows in `token_usage_events` (O(distinct models))
+        async with conn.execute(
+            """
+            SELECT DISTINCT model_key, provider_name, model_name
+            FROM token_usage_events
+            WHERE provider_name != '' OR model_name != ''
+            """
+        ) as cur_ev:
+            ev_combos = await cur_ev.fetchall()
+
+        for row in ev_combos:
+            old_mk = str(row["model_key"] or "")
+            prov = str(row["provider_name"] or "")
+            mod = str(row["model_name"] or "")
+            norm_key = split_model_identity(prov, mod)[0][:160]
+            if norm_key and old_mk != norm_key:
+                async with conn.execute(
+                    """
+                    UPDATE token_usage_events
+                    SET model_key = ?
+                    WHERE model_key = ? AND provider_name = ? AND model_name = ?
+                    """,
+                    (norm_key, old_mk, prov, mod),
+                ) as cur_upd:
+                    healed_events += max(0, int(cur_upd.rowcount or 0))
+
+        # 2. Heal & merge daily rollup rows in `token_usage_daily_rollups` (PK includes `model_key`)
+        async with conn.execute(
+            """
+            SELECT
+                day_local, scene, call_kind, model_key, provider_name, model_name,
+                input_tokens, cached_input_tokens, cache_write_tokens,
+                output_tokens, reasoning_tokens, total_tokens,
+                cache_input_tokens, cache_reported_calls,
+                total_calls, ok_calls, error_calls,
+                reported_calls, unconfirmed_calls, non_token_calls,
+                latency_ms_sum, updated_at
+            FROM token_usage_daily_rollups
+            WHERE provider_name != '' OR model_name != ''
+            """
+        ) as cur_ru:
+            ru_rows = await cur_ru.fetchall()
+
+        for row in ru_rows:
+            old_mk = str(row["model_key"] or "")
+            prov = str(row["provider_name"] or "")
+            mod = str(row["model_name"] or "")
+            norm_key = split_model_identity(prov, mod)[0][:160]
+            if not norm_key or old_mk == norm_key:
+                continue
+            async with conn.execute(
+                """
+                INSERT INTO token_usage_daily_rollups (
+                    day_local, scene, call_kind, model_key, provider_name, model_name,
+                    input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens,
+                    cache_input_tokens, cache_reported_calls,
+                    total_calls, ok_calls, error_calls,
+                    reported_calls, unconfirmed_calls, non_token_calls,
+                    latency_ms_sum, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day_local, scene, call_kind, model_key, provider_name, model_name) DO UPDATE SET
+                    input_tokens = input_tokens + excluded.input_tokens,
+                    cached_input_tokens = cached_input_tokens + excluded.cached_input_tokens,
+                    cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+                    output_tokens = output_tokens + excluded.output_tokens,
+                    reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+                    total_tokens = total_tokens + excluded.total_tokens,
+                    cache_input_tokens = cache_input_tokens + excluded.cache_input_tokens,
+                    cache_reported_calls = cache_reported_calls + excluded.cache_reported_calls,
+                    total_calls = total_calls + excluded.total_calls,
+                    ok_calls = ok_calls + excluded.ok_calls,
+                    error_calls = error_calls + excluded.error_calls,
+                    reported_calls = reported_calls + excluded.reported_calls,
+                    unconfirmed_calls = unconfirmed_calls + excluded.unconfirmed_calls,
+                    non_token_calls = non_token_calls + excluded.non_token_calls,
+                    latency_ms_sum = latency_ms_sum + excluded.latency_ms_sum,
+                    updated_at = MAX(updated_at, excluded.updated_at)
+                """,
+                (
+                    str(row["day_local"]),
+                    str(row["scene"]),
+                    str(row["call_kind"]),
+                    norm_key,
+                    prov,
+                    mod,
+                    int(row["input_tokens"] or 0),
+                    int(row["cached_input_tokens"] or 0),
+                    int(row["cache_write_tokens"] or 0),
+                    int(row["output_tokens"] or 0),
+                    int(row["reasoning_tokens"] or 0),
+                    int(row["total_tokens"] or 0),
+                    int(row["cache_input_tokens"] or 0),
+                    int(row["cache_reported_calls"] or 0),
+                    int(row["total_calls"] or 0),
+                    int(row["ok_calls"] or 0),
+                    int(row["error_calls"] or 0),
+                    int(row["reported_calls"] or 0),
+                    int(row["unconfirmed_calls"] or 0),
+                    int(row["non_token_calls"] or 0),
+                    int(row["latency_ms_sum"] or 0),
+                    float(row["updated_at"] or 0.0),
+                ),
+            ):
+                pass
+            async with conn.execute(
+                """
+                DELETE FROM token_usage_daily_rollups
+                WHERE day_local = ? AND scene = ? AND call_kind = ?
+                  AND model_key = ? AND provider_name = ? AND model_name = ?
+                """,
+                (
+                    str(row["day_local"]),
+                    str(row["scene"]),
+                    str(row["call_kind"]),
+                    old_mk,
+                    prov,
+                    mod,
+                ),
+            ):
+                pass
+            healed_rollups += 1
+
+        if healed_events or healed_rollups:
+            logger.info(
+                "Healed legacy duplicated token_usage model_key rows (events=%d, rollups=%d)",
+                healed_events,
+                healed_rollups,
+            )
+        return {"events": healed_events, "rollups": healed_rollups}
 
     async def _init_fts5(self, conn: aiosqlite.Connection) -> None:
         """Fail-open FTS5 virtual table, delete trigger, and backfill for existing watched/shared rows."""
@@ -1766,6 +1927,160 @@ class WatchStore:
                 )
             await conn.commit()
 
+    async def unmark_shared(
+        self,
+        media_key_or_id: str,
+        *,
+        platform: str | None = None,
+        expected_shared_at: float | None = None,
+        fallback_state: Literal["watched", "discovered", "skipped", "failed"] = "watched",
+    ) -> dict[str, Any]:
+        """Atomically roll back a shared mark when sole-channel delivery is later confirmed swallowed.
+
+        Decrements ``share_count = MAX(0, share_count - 1)``. When ``share_count`` reaches ``0``,
+        reverts ``state`` to ``fallback_state`` (default ``'watched'``), clears ``shared_at``,
+        and recomputes ``importance``. Leaves ``comment_verifications`` untouched so Layer-1
+        dedup continues preventing re-commenting on Avalon-flagged videos.
+        """
+        clean_fallback = str(fallback_state or "watched").strip().lower()
+        if clean_fallback not in ("watched", "discovered", "skipped", "failed"):
+            raise ValueError(f"Invalid fallback_state for unmark_shared: {fallback_state!r}")
+        mkey, _plat, _mid = _split_media_key(media_key_or_id, platform)
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT media_key, state, shared_at, share_count, pinned, digest_json
+                FROM videos
+                WHERE media_key = ?
+                """,
+                (mkey,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None and _plat == "bilibili":
+                base_bvid = normalize_bili_base_bvid(mkey)
+                if base_bvid:
+                    base_mkey = f"bilibili:{base_bvid}"
+                    async with conn.execute(
+                        """
+                        SELECT media_key, state, shared_at, share_count, pinned, digest_json
+                        FROM videos
+                        WHERE platform = 'bilibili'
+                          AND (state = 'shared' OR share_count > 0)
+                          AND (
+                              LOWER(media_key) = LOWER(?)
+                              OR LOWER(media_key) LIKE LOWER(?) || ':p%'
+                              OR LOWER(media_id) = LOWER(?)
+                              OR LOWER(media_id) LIKE LOWER(?) || ':p%'
+                          )
+                        ORDER BY shared_at DESC, updated_at DESC
+                        LIMIT 1
+                        """,
+                        (base_mkey, base_mkey, base_bvid, base_bvid),
+                    ) as cur_fb:
+                        row = await cur_fb.fetchone()
+                    if row is not None:
+                        mkey = str(row["media_key"])
+            if row is None:
+                return {
+                    "rolled_back": False,
+                    "reverted_to_fallback": False,
+                    "media_key": mkey,
+                    "prev_state": "",
+                    "new_state": "",
+                    "prev_share_count": 0,
+                    "new_share_count": 0,
+                    "reason": "not_found",
+                }
+
+            prev_state = str(row["state"] or "")
+            prev_share_count = max(0, int(row["share_count"] or 0))
+            prev_shared_at = (
+                float(row["shared_at"]) if row["shared_at"] is not None else None
+            )
+            if prev_state != "shared" and prev_share_count <= 0:
+                return {
+                    "rolled_back": False,
+                    "reverted_to_fallback": False,
+                    "media_key": mkey,
+                    "prev_state": prev_state,
+                    "new_state": prev_state,
+                    "prev_share_count": 0,
+                    "new_share_count": 0,
+                    "reason": "not_shared",
+                }
+
+            if expected_shared_at is not None:
+                if (
+                    prev_shared_at is None
+                    or abs(prev_shared_at - float(expected_shared_at)) > 1e-3
+                ):
+                    return {
+                        "rolled_back": False,
+                        "reverted_to_fallback": False,
+                        "media_key": mkey,
+                        "prev_state": prev_state,
+                        "new_state": prev_state,
+                        "prev_share_count": prev_share_count,
+                        "new_share_count": prev_share_count,
+                        "reason": "shared_at_mismatch",
+                    }
+
+            new_share_count = max(0, prev_share_count - 1)
+            if new_share_count == 0:
+                new_state = clean_fallback
+                new_shared_at: float | None = None
+                reverted_to_fallback = True
+            else:
+                new_state = prev_state
+                new_shared_at = prev_shared_at
+                reverted_to_fallback = False
+
+            self_score: float | None = None
+            raw_d = row["digest_json"]
+            if raw_d:
+                try:
+                    d_ex = json.loads(str(raw_d))
+                    if isinstance(d_ex, Mapping) and d_ex.get("self_score") is not None:
+                        self_score = float(d_ex["self_score"])
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    self_score = None
+
+            importance = compute_video_importance(
+                self_score=self_score,
+                share_count=new_share_count,
+                pinned=bool(row["pinned"]),
+                state=new_state,
+            )
+
+            async with conn.execute(
+                """
+                UPDATE videos
+                SET state = ?,
+                    shared_at = ?,
+                    share_count = ?,
+                    importance = ?,
+                    updated_at = ?
+                WHERE media_key = ?
+                """,
+                (new_state, new_shared_at, new_share_count, importance, now, mkey),
+            ):
+                pass
+            await conn.commit()
+
+        return {
+            "rolled_back": True,
+            "reverted_to_fallback": reverted_to_fallback,
+            "media_key": mkey,
+            "prev_state": prev_state,
+            "new_state": new_state,
+            "prev_share_count": prev_share_count,
+            "new_share_count": new_share_count,
+            "importance": importance,
+            "reason": "ok",
+        }
+
     async def update_cover_url(
         self,
         media_key_or_id: str,
@@ -2111,13 +2426,79 @@ class WatchStore:
                         else None
                     ),
                     "last_error": str(row.get("last_error") or ""),
+                    "comment_verification_status": "",
+                    "comment_verification_rpid": 0,
+                    "comment_verification_sole_share": False,
                     "created_at": float(row["created_at"]),
                     "updated_at": float(row["updated_at"]),
                 }
             )
             if len(items) >= max(1, int(limit)):
                 break
+        if items:
+            async with self._lock:
+                conn = self._require_conn()
+                await self._attach_latest_comment_verifications_locked(conn, items)
         return items
+
+    async def _attach_latest_comment_verifications_locked(
+        self,
+        conn: aiosqlite.Connection,
+        items: list[dict[str, Any]],
+    ) -> None:
+        """Enrich Bilibili history items with latest comment_verifications status in 1 batched query."""
+        bili_refs: list[tuple[int, str]] = []
+        unique_bvids: list[str] = []
+        seen: set[str] = set()
+        for idx, item in enumerate(items):
+            if str(item.get("platform") or "").strip().lower() != "bilibili":
+                continue
+            base_bvid = normalize_bili_base_bvid(
+                str(item.get("media_id") or item.get("media_key") or "")
+            )
+            if not base_bvid:
+                continue
+            key = base_bvid.lower()
+            bili_refs.append((idx, key))
+            if key not in seen:
+                seen.add(key)
+                unique_bvids.append(key)
+        if not unique_bvids:
+            return
+
+        latest_by_bvid: dict[str, tuple[str, int, bool]] = {}
+        chunk_size = 400
+        for start in range(0, len(unique_bvids), chunk_size):
+            chunk = unique_bvids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = f"""
+                SELECT rpid, bvid, status, sole_share
+                FROM comment_verifications
+                WHERE LOWER(
+                    CASE
+                        WHEN instr(bvid, ':') > 0 THEN substr(bvid, 1, instr(bvid, ':') - 1)
+                        ELSE bvid
+                    END
+                ) IN ({placeholders})
+                ORDER BY created_at DESC, updated_at DESC, rpid DESC
+            """
+            async with conn.execute(sql, tuple(chunk)) as cur:
+                cv_rows = await cur.fetchall()
+            for cv in cv_rows:
+                norm_cv = normalize_bili_base_bvid(str(cv["bvid"] or "")).lower()
+                if norm_cv and norm_cv not in latest_by_bvid:
+                    latest_by_bvid[norm_cv] = (
+                        str(cv["status"] or "").strip().lower(),
+                        int(cv["rpid"] or 0),
+                        bool(cv["sole_share"]),
+                    )
+
+        for idx, key in bili_refs:
+            found = latest_by_bvid.get(key)
+            if found is not None:
+                items[idx]["comment_verification_status"] = found[0]
+                items[idx]["comment_verification_rpid"] = found[1]
+                items[idx]["comment_verification_sole_share"] = found[2]
 
     async def list_retryable_videos(
         self,
@@ -4296,6 +4677,9 @@ class WatchStore:
                 if row["digest_checked_at"] is not None
                 else None
             ),
+            "comment_verification_status": "",
+            "comment_verification_rpid": 0,
+            "comment_verification_sole_share": False,
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),
             "score": round(float(score), 4),
@@ -4476,10 +4860,15 @@ class WatchStore:
             ),
             reverse=True,
         )
-        return [
+        items = [
             self._row_to_search_item(r, score=sc, match_backend=backend)
             for r, sc, backend in ranked[:k]
         ]
+        if items:
+            async with self._lock:
+                conn = self._require_conn()
+                await self._attach_latest_comment_verifications_locked(conn, items)
+        return items
 
     # ------------------------------------------------------------------
     # Digest Refresh Tracking & Low-Quality Candidate Pool (Issue #4)
@@ -5114,8 +5503,10 @@ class WatchStore:
                 INSERT INTO comment_verifications (
                     rpid, oid, reply_type, bvid, owner_mid, at_verified,
                     status, checkpoint1_status, checkpoint2_status,
-                    anon_found, auth_found, note, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    anon_found, auth_found, note,
+                    media_key, sole_share, share_date, rolled_back,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(rpid) DO UPDATE SET
                     status = excluded.status,
                     checkpoint1_status = CASE WHEN excluded.checkpoint1_status != '' THEN excluded.checkpoint1_status ELSE comment_verifications.checkpoint1_status END,
@@ -5123,6 +5514,10 @@ class WatchStore:
                     anon_found = excluded.anon_found,
                     auth_found = excluded.auth_found,
                     note = excluded.note,
+                    media_key = CASE WHEN excluded.media_key != '' THEN excluded.media_key ELSE comment_verifications.media_key END,
+                    sole_share = CASE WHEN excluded.sole_share != 0 THEN excluded.sole_share ELSE comment_verifications.sole_share END,
+                    share_date = CASE WHEN excluded.share_date != '' THEN excluded.share_date ELSE comment_verifications.share_date END,
+                    rolled_back = CASE WHEN excluded.rolled_back != 0 THEN excluded.rolled_back ELSE comment_verifications.rolled_back END,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -5138,12 +5533,36 @@ class WatchStore:
                     1 if record.get("anon_found") else 0,
                     1 if record.get("auth_found") else 0,
                     str(record.get("note") or "")[:240],
+                    str(record.get("media_key") or "")[:96],
+                    1 if record.get("sole_share") else 0,
+                    str(record.get("share_date") or "")[:16],
+                    1 if record.get("rolled_back") else 0,
                     float(record.get("created_at") or now),
                     float(record.get("updated_at") or now),
                 ),
             ):
                 pass
             await conn.commit()
+
+    async def mark_comment_verification_rolled_back(self, rpid: int) -> bool:
+        """Atomically mark a comment_verifications row as rolled back (returns False if already marked)."""
+        rpid_int = int(rpid or 0)
+        if rpid_int <= 0:
+            return False
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                UPDATE comment_verifications
+                SET rolled_back = 1, updated_at = ?
+                WHERE rpid = ? AND rolled_back = 0
+                """,
+                (now, rpid_int),
+            ) as cur:
+                claimed = int(cur.rowcount or 0) > 0
+            await conn.commit()
+        return claimed
 
     async def list_comment_verifications(self, *, limit: int = 30) -> list[dict[str, Any]]:
         """List recent Bilibili comment visibility verification records (newest first)."""
@@ -5164,6 +5583,8 @@ class WatchStore:
             item["at_verified"] = bool(item.get("at_verified"))
             item["anon_found"] = bool(item.get("anon_found"))
             item["auth_found"] = bool(item.get("auth_found"))
+            item["sole_share"] = bool(item.get("sole_share"))
+            item["rolled_back"] = bool(item.get("rolled_back"))
             out.append(item)
         return out
 

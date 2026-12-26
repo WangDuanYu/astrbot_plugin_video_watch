@@ -370,6 +370,29 @@
     return clean === "__off__" || clean === "off" || clean === "disabled";
   }
 
+  function formatDecisionOptionLabel(p) {
+    if (!p || typeof p !== "object") return "未命名决策模型";
+    const model = String(p.model || "").trim();
+    const id = String(p.id || "").trim();
+    const shortName = model || (id.includes("/") ? id.split("/").pop() : id) || "未命名决策模型";
+    const tags = [];
+    if (p.is_active) tags.push("默认");
+    tags.push(p.supports_multimodal === true ? "多模态" : "纯文本");
+    return `${shortName} · ${tags.join(" · ")}`;
+  }
+
+  function formatEmbeddingOptionLabel(p) {
+    if (!p || typeof p !== "object") return "未命名向量模型";
+    const model = String(p.model || "").trim();
+    const id = String(p.id || "").trim();
+    const full = formatProviderLabel(p) || "未命名向量模型";
+    const shortBase = full.length > 26
+      ? (model || (id.includes("/") ? id.split("/").pop() : id) || full)
+      : full;
+    const dimText = p.dim ? ` (${p.dim}维)` : "";
+    return `${shortBase}${dimText}${p.is_active ? " · 默认" : ""}`;
+  }
+
   function formatDecisionProviderLabel(p) {
     if (!p || typeof p !== "object") return "未命名决策模型";
     const base = String(p.display_label || "").trim()
@@ -466,8 +489,16 @@
     return "";
   }
 
-  function labelHistoryState(state) {
-    const raw = String(state || "").toLowerCase();
+  function labelHistoryState(state, verificationStatus, soleShare) {
+    const raw = String(state || "").trim().toLowerCase();
+    const verify = String(verificationStatus || "").trim().toLowerCase();
+    const isNonSoleShare = soleShare === false || soleShare === 0;
+    if (raw === "shared" && (verify === "pending" || verify === "under_review") && !isNonSoleShare) {
+      return { text: "评论核验中", cls: "pill-info" };
+    }
+    if (raw === "watched" && (verify === "shadow_hidden" || verify === "deleted_or_filtered")) {
+      return { text: "评论被吞 · 未送达", cls: "pill-danger" };
+    }
     if (raw === "watched_silent" || raw.includes("silent")) return { text: "静默自刷", cls: "pill-info" };
     if (raw.includes("share") || raw === "sent") return { text: "已分享", cls: "pill-success" };
     if (raw.includes("watch") || raw.includes("digest") || raw.includes("done") || raw.includes("cache")) {
@@ -1422,7 +1453,7 @@
         ? "bge-m3"
         : (effectiveEmbId === "openai-emb-small" ? "text-embedding-3-small" : effectiveEmbId);
       return {
-        plugin_version: "1.5.4",
+        plugin_version: "1.5.6",
         ui: {
           theme: mockState.uiTheme,
         },
@@ -3114,13 +3145,21 @@
     const item = document.createElement("div");
     item.className = `toast toast-${type}`;
     item.textContent = String(message || "");
-    container.appendChild(item);
-    window.setTimeout(() => {
+    item.title = "点击关闭提示";
+    let dismissed = false;
+    let timerId = null;
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
+      if (timerId !== null) window.clearTimeout(timerId);
       item.style.opacity = "0";
       item.style.transform = "translateY(6px)";
       item.style.transition = "opacity 0.2s, transform 0.2s";
       window.setTimeout(() => item.remove(), 220);
-    }, durationMs);
+    };
+    item.addEventListener("click", dismiss);
+    container.appendChild(item);
+    timerId = window.setTimeout(dismiss, durationMs);
   }
 
   function askConfirm(title, message, okText = "确认") {
@@ -3147,6 +3186,9 @@
   function switchTab(tabName) {
     if (!["overview", "wizard", "taste", "sandbox", "settings", "usage"].includes(tabName)) return;
     state.activeTab = tabName;
+    if (document.body) {
+      document.body.dataset.activeTab = tabName;
+    }
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
@@ -3517,14 +3559,15 @@
       sel.innerHTML = "";
       const defOpt = document.createElement("option");
       defOpt.value = "";
-      defOpt.textContent = "自动使用 AstrBot 默认向量模型";
+      defOpt.textContent = "自动跟随默认向量模型";
       sel.appendChild(defOpt);
       for (const p of embList) {
         const opt = document.createElement("option");
         opt.value = p.id;
         const base = formatProviderLabel(p) || "未命名向量模型";
         const dimText = p.dim ? ` (${p.dim}维)` : "";
-        opt.textContent = `${base}${dimText}${p.is_active ? " · 默认" : ""}`;
+        opt.textContent = formatEmbeddingOptionLabel(p);
+        opt.title = `${base}${dimText}${p.is_active ? " · 默认" : ""}`;
         sel.appendChild(opt);
       }
       if (currentVal && ![...sel.options].some((o) => o.value === currentVal)) {
@@ -3706,19 +3749,20 @@
 
       const defOpt = document.createElement("option");
       defOpt.value = "";
-      defOpt.textContent = "自动跟随 AstrBot 默认决策模型（推荐，未配置自动回退）";
+      defOpt.textContent = "自动跟随默认决策模型（推荐）";
       sel.appendChild(defOpt);
 
       for (const p of decList) {
         const opt = document.createElement("option");
         opt.value = p.id;
-        opt.textContent = formatDecisionProviderLabel(p);
+        opt.textContent = formatDecisionOptionLabel(p);
+        opt.title = formatDecisionProviderLabel(p);
         sel.appendChild(opt);
       }
 
       const offOpt = document.createElement("option");
       offOpt.value = "__off__";
-      offOpt.textContent = "不启用决策模型（沿用原有模型与规则）";
+      offOpt.textContent = "不启用（沿用原有模型与规则）";
       sel.appendChild(offOpt);
 
       if (currentVal && ![...sel.options].some((o) => o.value === currentVal)) {
@@ -3970,8 +4014,8 @@
         cfgPath: "understanding.taste_provider_id",
         inSettingsForm: true,
         defaults: [
-          { value: "", label: "随看视频模型同轮评价（默认，0 额外调用）" },
-          { value: "__chat__", label: `跟随 AstrBot 当前对话模型二次精评（当前：${activeChatLabel}）` },
+          { value: "", label: "同轮随视频大脑评价（默认）" },
+          { value: "__chat__", label: "跟随当前对话模型二次精评", title: `跟随 AstrBot 当前对话模型二次精评（当前：${activeChatLabel}）` },
         ],
       },
       {
@@ -3979,8 +4023,8 @@
         cfgPath: "proactive.pick_provider_id",
         inSettingsForm: true,
         defaults: [
-          { value: "", label: "关闭（仅规则初筛，默认 0 额外开销）" },
-          { value: "__chat__", label: `跟随 AstrBot 当前对话模型按人格挑片（当前：${activeChatLabel}）` },
+          { value: "", label: "关闭 · 仅规则初筛（默认）" },
+          { value: "__chat__", label: "跟随当前对话模型按人格挑片", title: `跟随 AstrBot 当前对话模型按人格挑片（当前：${activeChatLabel}）` },
         ],
       },
       {
@@ -3988,7 +4032,7 @@
         cfgPath: "proactive.share_copy_provider_id",
         inSettingsForm: true,
         defaults: [
-          { value: "", label: `自动跟随 AstrBot 当前对话模型（当前：${activeChatLabel}）` },
+          { value: "", label: "自动跟随当前对话模型（推荐）", title: `自动跟随 AstrBot 当前对话模型（当前：${activeChatLabel}）` },
         ],
       },
       {
@@ -3996,7 +4040,7 @@
         cfgPath: "memory.topic_digest_provider_id",
         inSettingsForm: true,
         defaults: [
-          { value: "", label: `自动跟随 AstrBot 默认对话模型（当前：${activeChatLabel}）` },
+          { value: "", label: "自动跟随默认对话模型（推荐）", title: `自动跟随 AstrBot 默认对话模型（当前：${activeChatLabel}）` },
         ],
       },
       {
@@ -4004,7 +4048,7 @@
         cfgPath: "comment_interact.reply_provider_id",
         inSettingsForm: false,
         defaults: [
-          { value: "", label: `自动跟随对应私聊的 AstrBot 对话模型（推荐 · 默认：${ciDefaultName}）` },
+          { value: "", label: "自动跟随私聊对话模型（推荐）", title: `自动跟随对应私聊的 AstrBot 对话模型（推荐 · 默认：${ciDefaultName}）` },
         ],
       },
       {
@@ -4012,7 +4056,7 @@
         cfgPath: "comment_interact.reply_provider_id",
         inSettingsForm: true,
         defaults: [
-          { value: "", label: `自动跟随对应私聊的 AstrBot 对话模型（推荐 · 默认：${ciDefaultName}）` },
+          { value: "", label: "自动跟随私聊对话模型（推荐）", title: `自动跟随对应私聊的 AstrBot 对话模型（推荐 · 默认：${ciDefaultName}）` },
         ],
       },
     ];
@@ -4031,6 +4075,7 @@
         const opt = document.createElement("option");
         opt.value = d.value;
         opt.textContent = d.label;
+        if (d.title) opt.title = d.title;
         sel.appendChild(opt);
       }
       for (const p of providers) {
@@ -4043,7 +4088,8 @@
       if (currentVal && ![...sel.options].some((o) => o.value === currentVal)) {
         const extra = document.createElement("option");
         extra.value = currentVal;
-        extra.textContent = currentVal === "__chat__" ? `跟随当前对话模型（${activeChatLabel}）` : currentVal;
+        extra.textContent = currentVal === "__chat__" ? "跟随当前对话模型" : currentVal;
+        extra.title = currentVal === "__chat__" ? `跟随当前对话模型（${activeChatLabel}）` : currentVal;
         sel.appendChild(extra);
       }
       sel.value = currentVal;
@@ -6015,7 +6061,7 @@
     const st = state.status;
     if (!st) return;
 
-    $("plugin-version").textContent = `v${st.plugin_version || "1.5.4"}`;
+    $("plugin-version").textContent = `v${st.plugin_version || "1.5.6"}`;
 
     // 1. Readiness Banner, Connection Pill & 4-KPI Strip
     const cl = st.checklist || {};
@@ -6836,16 +6882,16 @@
         sel: tasteSel,
         val: tasteVal,
         defaults: [
-          { value: "", label: "随视频大脑按人格同轮输出（默认 · 0 额外调用）" },
-          { value: "__chat__", label: `跟随 AstrBot 当前对话模型二次精评（当前：${activeChatLabel}）` },
+          { value: "", label: "同轮随视频大脑评价（默认）" },
+          { value: "__chat__", label: "跟随当前对话模型二次精评", title: `跟随 AstrBot 当前对话模型二次精评（当前：${activeChatLabel}）` },
         ],
       },
       {
         sel: pickSel,
         val: pickVal,
         defaults: [
-          { value: "", label: "关闭 · 仅规则与分区初筛（默认 · 0 额外调用）" },
-          { value: "__chat__", label: `跟随 AstrBot 当前对话模型按人格挑片（当前：${activeChatLabel}）` },
+          { value: "", label: "关闭 · 仅规则初筛（默认）" },
+          { value: "__chat__", label: "跟随当前对话模型按人格挑片", title: `跟随 AstrBot 当前对话模型按人格挑片（当前：${activeChatLabel}）` },
         ],
       },
     ];
@@ -6857,6 +6903,7 @@
         const opt = document.createElement("option");
         opt.value = d.value;
         opt.textContent = d.label;
+        if (d.title) opt.title = d.title;
         s.sel.appendChild(opt);
       }
       for (const p of providers) {
@@ -6869,7 +6916,8 @@
       if (s.val && ![...s.sel.options].some((o) => o.value === s.val)) {
         const extra = document.createElement("option");
         extra.value = s.val;
-        extra.textContent = s.val === "__chat__" ? `跟随当前对话模型（${activeChatLabel}）` : s.val;
+        extra.textContent = s.val === "__chat__" ? "跟随当前对话模型" : s.val;
+        extra.title = s.val === "__chat__" ? `跟随当前对话模型（${activeChatLabel}）` : s.val;
         s.sel.appendChild(extra);
       }
       s.sel.value = s.val;
@@ -8197,7 +8245,7 @@
 
     const plat = item.platform === "douyin" ? "douyin" : "bilibili";
     const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
-    const stBadge = labelHistoryState(item.state);
+    const stBadge = labelHistoryState(item.state, item.comment_verification_status, item.comment_verification_sole_share);
     const affBadge = renderPersonaAffinityBadge(item.persona_affinity);
     const hasScore = item.self_score !== null && item.self_score !== undefined && Number.isFinite(Number(item.self_score));
     const scoreNum = hasScore ? Number(item.self_score) : 0;
@@ -8286,7 +8334,7 @@
       container.innerHTML = filtered.map((item) => {
         const plat = item.platform === "douyin" ? "douyin" : "bilibili";
         const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
-        const stBadge = labelHistoryState(item.state);
+        const stBadge = labelHistoryState(item.state, item.comment_verification_status, item.comment_verification_sole_share);
         const isFailed = String(item.state || "").toLowerCase() === "failed";
         const href = safeHttpUrl(item.share_url);
         const coverUrl = normalizeCoverUrl(item.cover_url);
@@ -8355,7 +8403,7 @@
     container.innerHTML = filtered.map((item) => {
       const plat = item.platform === "douyin" ? "douyin" : "bilibili";
       const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
-      const stBadge = labelHistoryState(item.state);
+      const stBadge = labelHistoryState(item.state, item.comment_verification_status, item.comment_verification_sole_share);
       const isFailed = String(item.state || "").toLowerCase() === "failed";
       const href = safeHttpUrl(item.share_url);
       const dur = formatDuration(item.duration_s);
@@ -12639,6 +12687,9 @@
   }
 
   async function boot() {
+    if (document.body) {
+      document.body.dataset.activeTab = state.activeTab || "overview";
+    }
     bindEvents();
     startThemeObserver();
     await initBridge();
