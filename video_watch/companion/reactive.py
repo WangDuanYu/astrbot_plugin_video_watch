@@ -9,8 +9,9 @@ import json
 import os
 import re
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from ..media.embedding import (
     build_digest_embedding_text,
     embed_text_fail_open,
 )
+from ..media.understand import format_exc_brief
 from ..provider_guard import host_chat_providers_ready
 from ..models import (
     VALID_ANALYSIS_DEPTHS,
@@ -104,6 +106,10 @@ _PAGE_SUFFIX_RE = re.compile(r":p(\d+)$", re.IGNORECASE)
 SESSION_SHARE_TTL_SECONDS = 900.0  # 15-minute per-session follow-up continuity
 SESSION_SHARE_MAX_ITEMS = 2
 SESSION_SHARE_MAX_SCOPES = 200
+
+PENDING_GROUP_CARD_TTL_SECONDS = 180.0  # 3-minute group standalone card follow-up window
+PENDING_GROUP_CARD_MAX_ENTRIES = 256
+_CQ_REPLY_ID_RE = re.compile(r"\[CQ:reply,[^\]]*\bid=([^,\]]+)", re.IGNORECASE)
 
 
 def _safe_thumb_prefix(media_key: str) -> str:
@@ -285,6 +291,413 @@ def _event_scope_key(event: Any) -> str:
         except Exception:
             pass
     return "default"
+
+
+def _clean_id_value(raw: Any) -> str:
+    return "" if raw is None or isinstance(raw, bool) else str(raw).strip()
+
+
+def _safe_call(obj: Any, attr: str) -> Any:
+    fn = getattr(obj, attr, None)
+    if not callable(fn):
+        return None
+    try:
+        return fn()
+    except Exception:
+        return None
+
+
+def _extract_event_platform(event: Any) -> str:
+    """Return normalized platform/adapter identifier for cross-platform isolation."""
+    if event is None:
+        return ""
+    for attr in ("get_platform_id", "get_platform_name"):
+        val = _clean_id_value(_safe_call(event, attr))
+        if val:
+            return val.lower()
+    pmeta = getattr(event, "platform_meta", None)
+    if pmeta is not None:
+        for attr in ("id", "name"):
+            val = _clean_id_value(getattr(pmeta, attr, None))
+            if val:
+                return val.lower()
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+    if ":" in umo:
+        prefix = umo.split(":", 1)[0].strip()
+        if prefix:
+            return prefix.lower()
+    return "default"
+
+
+def _extract_event_group_scope(event: Any) -> str:
+    """Return canonical group scope ID for group events, or '' for private/non-group events."""
+    if event is None or not _is_group_event(event) or bool(_safe_call(event, "is_private_chat")):
+        return ""
+    msg_obj = getattr(event, "message_obj", None)
+    raw_payload = getattr(msg_obj, "raw_message", None) if msg_obj is not None else None
+    for cand in (
+        _safe_call(event, "get_group_id"),
+        getattr(msg_obj, "group_id", None) if msg_obj is not None else None,
+        raw_payload.get("group_id") if isinstance(raw_payload, Mapping) else None,
+    ):
+        gid = _clean_id_value(cand)
+        if gid:
+            return gid
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+    parts = umo.split(":", 2)
+    if len(parts) == 3 and "group" in parts[1].lower() and parts[2].strip():
+        return parts[2].strip()
+    return ""
+
+
+def _extract_event_sender_id(event: Any) -> str:
+    """Extract normalized sender user_id from an AstrMessageEvent, or '' if unavailable."""
+    if event is None:
+        return ""
+    msg_obj = getattr(event, "message_obj", None)
+    sender = getattr(msg_obj, "sender", None) if msg_obj is not None else None
+    raw_msg = getattr(msg_obj, "raw_message", None) if msg_obj is not None else None
+    raw_sender = raw_msg.get("sender") if isinstance(raw_msg, Mapping) else None
+    event_raw = getattr(event, "raw_message", None)
+    for cand in (
+        _safe_call(event, "get_sender_id"),
+        getattr(sender, "user_id", None) if sender is not None else None,
+        raw_msg.get("user_id") if isinstance(raw_msg, Mapping) else None,
+        raw_sender.get("user_id") if isinstance(raw_sender, Mapping) else None,
+        event_raw.get("user_id") if isinstance(event_raw, Mapping) else None,
+    ):
+        val = _clean_id_value(cand)
+        if val:
+            return val
+    return ""
+
+
+def _extract_event_message_id(event: Any) -> str:
+    """Extract normalized platform message_id from an AstrMessageEvent, or '' if unavailable."""
+    if event is None:
+        return ""
+    msg_obj = getattr(event, "message_obj", None)
+    raw_msg = getattr(msg_obj, "raw_message", None) if msg_obj is not None else None
+    event_raw = getattr(event, "raw_message", None)
+    for cand in (
+        getattr(msg_obj, "message_id", None) if msg_obj is not None else None,
+        raw_msg.get("message_id") if isinstance(raw_msg, Mapping) else None,
+        getattr(event, "message_id", None),
+        event_raw.get("message_id") if isinstance(event_raw, Mapping) else None,
+    ):
+        val = _clean_id_value(cand)
+        if val:
+            return val
+    return ""
+
+
+def _extract_reply_id_from_segment(seg: Any) -> str:
+    if seg is None:
+        return ""
+    if isinstance(seg, Mapping):
+        if str(seg.get("type") or "").strip().lower() != "reply":
+            return ""
+        data = seg.get("data")
+        for src in (data, seg):
+            if isinstance(src, Mapping):
+                for key in ("id", "message_id"):
+                    val = _clean_id_value(src.get(key))
+                    if val:
+                        return val
+        return ""
+    cls_name = type(seg).__name__.lower()
+    seg_type = str(getattr(seg, "type", "") or "").strip().lower()
+    if cls_name == "reply" or seg_type == "reply" or seg_type.endswith(".reply"):
+        for attr in ("id", "message_id"):
+            val = _clean_id_value(getattr(seg, attr, None))
+            if val:
+                return val
+    return ""
+
+
+def _extract_reply_ids_from_event(event: Any) -> list[str]:
+    """Extract deterministic Reply(id=...) message IDs from structured message segments."""
+    if event is None:
+        return []
+    ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        if val and val not in seen:
+            seen.add(val)
+            ids.append(val)
+
+    msg_obj = getattr(event, "message_obj", None)
+    for seg_seq in (
+        getattr(msg_obj, "message", None) if msg_obj is not None else None,
+        _safe_call(event, "get_messages"),
+    ):
+        if isinstance(seg_seq, (list, tuple)):
+            for seg in seg_seq:
+                _add(_extract_reply_id_from_segment(seg))
+
+    for raw_payload in (
+        getattr(msg_obj, "raw_message", None) if msg_obj is not None else None,
+        getattr(event, "raw_message", None),
+    ):
+        if raw_payload is None:
+            continue
+        raw_segs = (
+            raw_payload.get("message")
+            if isinstance(raw_payload, Mapping)
+            else getattr(raw_payload, "message", None)
+        )
+        if isinstance(raw_segs, (list, tuple)):
+            for seg in raw_segs:
+                _add(_extract_reply_id_from_segment(seg))
+        raw_cq = (
+            raw_payload.get("raw_message")
+            if isinstance(raw_payload, Mapping)
+            else getattr(raw_payload, "raw_message", None)
+        )
+        if isinstance(raw_cq, str):
+            for m in _CQ_REPLY_ID_RE.finditer(raw_cq):
+                _add(_clean_id_value(m.group(1)))
+    return ids
+
+
+@dataclass(slots=True)
+class PendingGroupCardEntry:
+    """Short-lived record of a standalone group video share card awaiting follow-up."""
+
+    platform: str
+    group_scope: str
+    sender_id: str
+    message_id: str
+    refs: tuple[MediaRef, ...]
+    card_title: str = ""
+    hydrated_text: str = ""
+    created_mono: float = 0.0
+    expires_mono: float = 0.0
+
+
+class PendingGroupCardCache:
+    """Bounded, TTL-expiring cache for standalone group video share cards (Issue #68).
+
+    Dual-indexed with strict isolation by `(platform, group_scope, sender_id)` and
+    `(platform, group_scope, message_id)` for deterministic `Reply(id=...)` lookup.
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = PENDING_GROUP_CARD_TTL_SECONDS,
+        max_entries: int = PENDING_GROUP_CARD_MAX_ENTRIES,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.ttl_seconds = max(0.0, float(ttl_seconds))
+        self.max_entries = max(1, int(max_entries))
+        self._clock = clock or time.monotonic
+        self._next_seq = 1
+        self._entries: OrderedDict[int, PendingGroupCardEntry] = OrderedDict()
+        self._sender_idx: dict[tuple[str, str, str], int] = {}
+        self._message_idx: dict[tuple[str, str, str], int] = {}
+
+    def _remove_seq(self, seq: int) -> PendingGroupCardEntry | None:
+        entry = self._entries.pop(seq, None)
+        if entry is None:
+            return None
+        skey = (entry.platform, entry.group_scope, entry.sender_id)
+        if self._sender_idx.get(skey) == seq:
+            self._sender_idx.pop(skey, None)
+        if entry.message_id:
+            mkey = (entry.platform, entry.group_scope, entry.message_id)
+            if self._message_idx.get(mkey) == seq:
+                self._message_idx.pop(mkey, None)
+        return entry
+
+    def _prune_if_unreferenced(self, seq: int) -> None:
+        entry = self._entries.get(seq)
+        if entry is None:
+            return
+        if self._sender_idx.get((entry.platform, entry.group_scope, entry.sender_id)) == seq:
+            return
+        if (
+            entry.message_id
+            and self._message_idx.get((entry.platform, entry.group_scope, entry.message_id)) == seq
+        ):
+            return
+        self._entries.pop(seq, None)
+
+    def _evict_expired(self, now: float) -> None:
+        if self.ttl_seconds <= 0:
+            self.clear()
+            return
+        for seq in [s for s, e in self._entries.items() if e.expires_mono <= now]:
+            self._remove_seq(seq)
+
+    def record(
+        self,
+        *,
+        platform: str,
+        group_scope: str,
+        sender_id: str,
+        refs: Sequence[MediaRef],
+        message_id: str = "",
+        card_title: str = "",
+        hydrated_text: str = "",
+    ) -> PendingGroupCardEntry | None:
+        if self.ttl_seconds <= 0:
+            return None
+        plat, grp, sender = (
+            _clean_id_value(platform).lower(),
+            _clean_id_value(group_scope),
+            _clean_id_value(sender_id),
+        )
+        if not plat or not grp or not sender:
+            return None
+
+        clean_title = " ".join(str(card_title or "").split()).strip()
+        normalized: list[MediaRef] = []
+        seen_keys: set[str] = set()
+        for ref in refs:
+            if not isinstance(ref, MediaRef) or ref.canonical_key in seen_keys:
+                continue
+            seen_keys.add(ref.canonical_key)
+            if clean_title and not str(ref.title_hint or "").strip():
+                ref = replace(ref, title_hint=clean_title)
+            normalized.append(ref)
+            if len(normalized) >= MAX_REFS_PER_TURN:
+                break
+        if not normalized:
+            return None
+
+        now = float(self._clock())
+        self._evict_expired(now)
+        mid = _clean_id_value(message_id)
+        entry = PendingGroupCardEntry(
+            platform=plat,
+            group_scope=grp,
+            sender_id=sender,
+            message_id=mid,
+            refs=tuple(normalized),
+            card_title=clean_title,
+            hydrated_text=str(hydrated_text or "").strip(),
+            created_mono=now,
+            expires_mono=now + self.ttl_seconds,
+        )
+
+        seq = self._next_seq
+        self._next_seq += 1
+        self._entries[seq] = entry
+
+        skey = (plat, grp, sender)
+        prev_sender = self._sender_idx.get(skey)
+        self._sender_idx[skey] = seq
+        if prev_sender is not None and prev_sender != seq:
+            self._prune_if_unreferenced(prev_sender)
+
+        if mid:
+            mkey = (plat, grp, mid)
+            prev_msg = self._message_idx.get(mkey)
+            self._message_idx[mkey] = seq
+            if prev_msg is not None and prev_msg != seq:
+                self._prune_if_unreferenced(prev_msg)
+
+        while len(self._entries) > self.max_entries:
+            self._remove_seq(next(iter(self._entries)))
+        return entry
+
+    def consume(
+        self,
+        *,
+        platform: str,
+        group_scope: str,
+        sender_id: str = "",
+        reply_ids: Sequence[str] = (),
+    ) -> tuple[PendingGroupCardEntry | None, str]:
+        """Consume at most one pending card (`'reply'` first, then `'sender'` fallback)."""
+        now = float(self._clock())
+        self._evict_expired(now)
+        plat, grp = _clean_id_value(platform).lower(), _clean_id_value(group_scope)
+        if not plat or not grp:
+            return None, ""
+
+        clean_reply_ids: list[str] = []
+        for raw_rid in reply_ids:
+            rid = _clean_id_value(raw_rid)
+            if not rid:
+                continue
+            clean_reply_ids.append(rid)
+            seq = self._message_idx.get((plat, grp, rid))
+            if seq is not None:
+                entry = self._remove_seq(seq)
+                if entry is not None and entry.expires_mono > now:
+                    return entry, "reply"
+
+        sender = _clean_id_value(sender_id)
+        seq = self._sender_idx.get((plat, grp, sender)) if sender else None
+        if seq is not None:
+            candidate = self._entries.get(seq)
+            if candidate is None or candidate.expires_mono <= now:
+                self._remove_seq(seq)
+                return None, ""
+            if (
+                clean_reply_ids
+                and candidate.message_id
+                and candidate.message_id not in clean_reply_ids
+            ):
+                return None, ""
+            entry = self._remove_seq(seq)
+            if entry is not None and entry.expires_mono > now:
+                return entry, "sender"
+        return None, ""
+
+    def discard(
+        self,
+        *,
+        platform: str,
+        group_scope: str,
+        sender_id: str = "",
+        message_id: str = "",
+        reply_ids: Sequence[str] = (),
+        direct_refs: Sequence[MediaRef] = (),
+    ) -> int:
+        """Invalidate matching pending entries when an event already carries direct video refs."""
+        now = float(self._clock())
+        self._evict_expired(now)
+        plat, grp = _clean_id_value(platform).lower(), _clean_id_value(group_scope)
+        if not plat or not grp:
+            return 0
+
+        removed = 0
+        mid = _clean_id_value(message_id)
+        for cand_mid in (mid, *(_clean_id_value(r) for r in reply_ids)):
+            seq = self._message_idx.get((plat, grp, cand_mid)) if cand_mid else None
+            if seq is not None and self._remove_seq(seq) is not None:
+                removed += 1
+
+        sender = _clean_id_value(sender_id)
+        seq = self._sender_idx.pop((plat, grp, sender), None) if sender else None
+        if seq is not None:
+            removed += 1
+            entry = self._entries.get(seq)
+            if entry is not None:
+                direct_keys = {r.canonical_key for r in direct_refs if isinstance(r, MediaRef)}
+                entry_keys = {r.canonical_key for r in entry.refs}
+                if (
+                    not entry.message_id
+                    or (mid and entry.message_id == mid)
+                    or bool(direct_keys & entry_keys)
+                ):
+                    self._remove_seq(seq)
+                else:
+                    self._prune_if_unreferenced(seq)
+        return removed
+
+    def __len__(self) -> int:
+        self._evict_expired(float(self._clock()))
+        return len(self._entries)
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._sender_idx.clear()
+        self._message_idx.clear()
 
 
 def _format_count(value: int) -> str:
@@ -488,7 +901,12 @@ class ThumbnailLruCache:
                 if dst.is_file() and dst.stat().st_size > 0:
                     saved.append(dst)
             except Exception as exc:
-                logger.debug("Failed to cache thumbnail %s for %s: %s", src, media_key, exc)
+                logger.debug(
+                    "Failed to cache thumbnail %s for %s: %s",
+                    src,
+                    media_key,
+                    format_exc_brief(exc),
+                )
                 dst.unlink(missing_ok=True)
         self.prune()
         return saved
@@ -889,6 +1307,9 @@ class VideoWatchService:
         topic_synthesizer: Any | None = None,
         bridge: Any | None = None,
         media_cache: LocalMediaCache | None = None,
+        pending_group_card_ttl_s: float = PENDING_GROUP_CARD_TTL_SECONDS,
+        pending_group_card_max_entries: int = PENDING_GROUP_CARD_MAX_ENTRIES,
+        pending_group_card_clock: Callable[[], float] | None = None,
     ) -> None:
         self.context = context
         self.http_transport = http_transport
@@ -904,8 +1325,79 @@ class VideoWatchService:
         self.thumb_cache = ThumbnailLruCache(thumb_cache_dir)
         self.media_cache: LocalMediaCache | None = media_cache
         self.debounce = UrlDebounceCache(ttl_seconds=watch_config.url_debounce_ttl_s)
+        self.pending_group_cards = PendingGroupCardCache(
+            ttl_seconds=pending_group_card_ttl_s,
+            max_entries=pending_group_card_max_entries,
+            clock=pending_group_card_clock,
+        )
         self._inflight: dict[str, asyncio.Task[WatchResult]] = {}
         self._recent_session_shares: dict[str, list[dict[str, Any]]] = {}
+
+    def record_pending_group_card(
+        self,
+        event: Any,
+        *,
+        refs: Sequence[MediaRef] | None = None,
+        card_title: str = "",
+        hydrated_text: str = "",
+    ) -> PendingGroupCardEntry | None:
+        """Record a hydrated standalone group video share card for follow-up pickup (Issue #68)."""
+        if event is None:
+            return None
+        if not self.reactive_config.enable or not self.reactive_config.auto_inject_on_link:
+            return None
+        if self.watch_config is not None and not bool(getattr(self.watch_config, "enabled", True)):
+            return None
+        if self.reactive_config.ignore_groups:
+            return None
+        group_scope = _extract_event_group_scope(event)
+        if not group_scope:
+            return None
+        sender_id = _extract_event_sender_id(event)
+        if not sender_id:
+            return None
+        eff_refs = list(refs) if refs is not None else extract_media_refs_from_event(event)
+        if not eff_refs:
+            return None
+        return self.pending_group_cards.record(
+            platform=_extract_event_platform(event),
+            group_scope=group_scope,
+            sender_id=sender_id,
+            refs=eff_refs,
+            message_id=_extract_event_message_id(event),
+            card_title=card_title,
+            hydrated_text=hydrated_text,
+        )
+
+    def _consume_pending_group_card_for_event(
+        self, event: Any
+    ) -> tuple[PendingGroupCardEntry | None, str]:
+        if self.watch_config is not None and not bool(getattr(self.watch_config, "enabled", True)):
+            return None, ""
+        group_scope = _extract_event_group_scope(event)
+        if not group_scope:
+            return None, ""
+        return self.pending_group_cards.consume(
+            platform=_extract_event_platform(event),
+            group_scope=group_scope,
+            sender_id=_extract_event_sender_id(event),
+            reply_ids=_extract_reply_ids_from_event(event),
+        )
+
+    def _discard_pending_group_card_for_event(
+        self, event: Any, *, direct_refs: Sequence[MediaRef] = ()
+    ) -> int:
+        group_scope = _extract_event_group_scope(event)
+        if not group_scope:
+            return 0
+        return self.pending_group_cards.discard(
+            platform=_extract_event_platform(event),
+            group_scope=group_scope,
+            sender_id=_extract_event_sender_id(event),
+            message_id=_extract_event_message_id(event),
+            reply_ids=_extract_reply_ids_from_event(event),
+            direct_refs=direct_refs,
+        )
 
     def set_topic_synthesizer(self, synthesizer: Any | None) -> None:
         """Attach or replace the optional cross-video topic digest synthesizer."""
@@ -1126,7 +1618,10 @@ class VideoWatchService:
                     if isinstance(info, Mapping):
                         eff_profile = str(info.get("profile_text") or "").strip()
                 except Exception as exc:
-                    logger.debug("Fail-open persona taste profile lookup skipped: %s", exc)
+                    logger.debug(
+                        "Fail-open persona taste profile lookup skipped: %s",
+                        format_exc_brief(exc),
+                    )
 
         raw_slot = (
             str(taste_provider_id or "").strip()
@@ -1145,7 +1640,10 @@ class VideoWatchService:
                     )
                     eff_taste_pid = str(pid or "").strip()
                 except Exception as exc:
-                    logger.debug("Fail-open taste_provider_id resolution skipped: %s", exc)
+                    logger.debug(
+                        "Fail-open taste_provider_id resolution skipped: %s",
+                        format_exc_brief(exc),
+                    )
                     eff_taste_pid = ""
             else:
                 eff_taste_pid = raw_slot
@@ -1164,6 +1662,7 @@ class VideoWatchService:
         taste_provider_id: str = "",
         umo: str = "",
         fallback_reason: str = "",
+        watch_budget_s: float | None = None,
     ) -> VideoDigest:
         fn = self.understand_engine.understand
         kwargs: dict[str, Any] = {"analysis_depth": analysis_depth}
@@ -1188,6 +1687,12 @@ class VideoWatchService:
                 kwargs["umo"] = umo
             if fallback_reason and (has_varkw or "fallback_reason" in sig.parameters):
                 kwargs["fallback_reason"] = fallback_reason
+            if (
+                watch_budget_s is not None
+                and float(watch_budget_s) > 0
+                and (has_varkw or "watch_budget_s" in sig.parameters)
+            ):
+                kwargs["watch_budget_s"] = float(watch_budget_s)
         except (TypeError, ValueError):
             pass
         return await fn(media, **kwargs)
@@ -1257,7 +1762,11 @@ class VideoWatchService:
                 return False
             return bool(await save_fn(media_key, vec, platform=platform))
         except Exception as exc:
-            logger.debug("Fail-open digest embedding skipped for %s: %s", media_key, exc)
+            logger.debug(
+                "Fail-open digest embedding skipped for %s: %s",
+                media_key,
+                format_exc_brief(exc),
+            )
             return False
 
     async def _maybe_trigger_topic_digest(self) -> dict[str, Any] | None:
@@ -1271,7 +1780,10 @@ class VideoWatchService:
         try:
             return await fn()
         except Exception as exc:
-            logger.debug("Fail-open topic digest trigger skipped: %s", exc)
+            logger.debug(
+                "Fail-open topic digest trigger skipped: %s",
+                format_exc_brief(exc),
+            )
             return None
 
     def _now_ts(self) -> float:
@@ -1555,7 +2067,11 @@ class VideoWatchService:
                         self.thumb_cache.save_images, mkey, kf_paths, limit=max_thumbs
                     )
             except Exception as exc:
-                logger.debug("Chat keyframe thumbnail extraction skipped for %s: %s", mkey, exc)
+                logger.debug(
+                    "Chat keyframe thumbnail extraction skipped for %s: %s",
+                    mkey,
+                    format_exc_brief(exc),
+                )
 
         # Lightweight cover image fallback (works for both Douyin & Bilibili)
         if media.cover_url:
@@ -1579,7 +2095,11 @@ class VideoWatchService:
                         self.thumb_cache.save_images, mkey, [cover_dst], limit=1
                     )
             except Exception as exc:
-                logger.debug("Cover thumbnail download skipped for %s: %s", mkey, exc)
+                logger.debug(
+                    "Cover thumbnail download skipped for %s: %s",
+                    mkey,
+                    format_exc_brief(exc),
+                )
 
         return []
 
@@ -1593,8 +2113,10 @@ class VideoWatchService:
         taste_provider_id: str = "",
         umo: str = "",
         download_timeout_override: float | None = None,
+        watch_budget_s: float | None = None,
     ) -> tuple[VideoDigest, list[Path]]:
         """Download media/note assets into a temp workdir, run multimodal understanding, and cache thumbs."""
+        dl_started = time.monotonic()
         mkey = _scoped_media_key_for_media(media)
         provider = self._provider_for_platform(media.platform)
         eff_profile, eff_taste_pid = await self._resolve_persona_taste_and_provider(
@@ -1602,6 +2124,16 @@ class VideoWatchService:
             taste_provider_id=taste_provider_id,
             umo=umo,
         )
+
+        def _remaining_understand_budget() -> float | None:
+            if watch_budget_s is None or float(watch_budget_s) <= 0:
+                return None
+            total_b = float(watch_budget_s)
+            after_dl = max(0.0, total_b - max(0.0, time.monotonic() - dl_started))
+            post_reserve = min(8.0, after_dl * 0.08)
+            floor_s = min(total_b, 10.0)
+            return max(floor_s, after_dl - post_reserve)
+
         thumbs: list[Path] = []
         async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
             local_video_path: Path | None = None
@@ -1626,7 +2158,11 @@ class VideoWatchService:
                             max_images=eff_max_images,
                         )
                     except Exception as exc:
-                        logger.warning("Note image download failed for %s: %s", mkey, exc)
+                        logger.warning(
+                            "Note image download failed for %s: %s",
+                            mkey,
+                            format_exc_brief(exc),
+                        )
                 digest = await self._call_understand_engine(
                     media,
                     transport=provider,
@@ -1635,6 +2171,7 @@ class VideoWatchService:
                     persona_taste_profile=eff_profile,
                     taste_provider_id=eff_taste_pid,
                     umo=umo,
+                    watch_budget_s=_remaining_understand_budget(),
                 )
             else:
                 eff_max_bytes = (
@@ -1727,19 +2264,19 @@ class VideoWatchService:
                                 logger.info(
                                     "Video download exceeded cap for %s (%s); switched to DASH audio-only + cover fallback.",
                                     mkey,
-                                    exc,
+                                    format_exc_brief(exc),
                                 )
                             except Exception as audio_exc:
                                 logger.warning(
                                     "DASH audio-only fallback failed for %s (%s); falling back to Tier-3.5 subtitles/danmaku/cover.",
                                     mkey,
-                                    audio_exc,
+                                    format_exc_brief(audio_exc),
                                 )
                         else:
                             logger.warning(
                                 "Video download exceeded cap for %s (%s); falling back to Tier-3.5 subtitles/danmaku/cover.",
                                 mkey,
-                                exc,
+                                format_exc_brief(exc),
                             )
                     except asyncio.TimeoutError:
                         dl_exc_note = f"视频下载超时（>{float(download_timeout_override or 0):.0f}s）"
@@ -1749,12 +2286,13 @@ class VideoWatchService:
                             float(download_timeout_override or 0),
                         )
                     except Exception as exc:
-                        dl_exc_note = str(exc) or type(exc).__name__
+                        dl_exc_note = format_exc_brief(exc)
                         logger.warning(
                             "Video download failed for %s (%s); falling back to Tier-3.5 subtitles/danmaku/cover.",
                             mkey,
-                            exc,
+                            dl_exc_note,
                         )
+                eff_understand_budget = _remaining_understand_budget()
                 if local_video_path is not None:
                     digest = await self._call_understand_engine(
                         media,
@@ -1763,6 +2301,7 @@ class VideoWatchService:
                         persona_taste_profile=eff_profile,
                         taste_provider_id=eff_taste_pid,
                         umo=umo,
+                        watch_budget_s=eff_understand_budget,
                     )
                 elif local_audio_path is not None:
                     try:
@@ -1776,12 +2315,13 @@ class VideoWatchService:
                             taste_provider_id=eff_taste_pid,
                             umo=umo,
                             fallback_reason=dl_exc_note,
+                            watch_budget_s=eff_understand_budget,
                         )
                     except Exception as exc:
                         logger.debug(
                             "Audio-only fallback engine call failed for %s (%s); using metadata_only.",
                             mkey,
-                            exc,
+                            format_exc_brief(exc),
                         )
                         digest = build_metadata_only_digest(
                             media,
@@ -1805,12 +2345,13 @@ class VideoWatchService:
                             taste_provider_id=eff_taste_pid,
                             umo=umo,
                             fallback_reason=fallback_reason,
+                            watch_budget_s=eff_understand_budget,
                         )
                     except Exception as exc:
                         logger.debug(
                             "Tier-3.5 fallback engine call failed for %s (%s); using metadata_only.",
                             mkey,
-                            exc,
+                            format_exc_brief(exc),
                         )
                         digest = build_metadata_only_digest(
                             media,
@@ -1841,6 +2382,7 @@ class VideoWatchService:
         umo: str = "",
         bill_to_watch_limit: bool | None = None,
         download_timeout_override: float | None = None,
+        watch_budget_s: float | None = None,
     ) -> WatchResult:
         """Understand an already-fetched Douyin or Bilibili VideoMedia with SQLite caching.
 
@@ -1883,6 +2425,7 @@ class VideoWatchService:
             taste_provider_id=taste_provider_id,
             umo=umo,
             download_timeout_override=download_timeout_override,
+            watch_budget_s=watch_budget_s,
         )
 
         if media.platform == "bilibili":
@@ -2016,7 +2559,11 @@ class VideoWatchService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug("reactive record_watch_taste skipped for %s: %s", media_key, exc)
+            logger.debug(
+                "reactive record_watch_taste skipped for %s: %s",
+                media_key,
+                format_exc_brief(exc),
+            )
 
     async def refresh_digest(
         self,
@@ -2128,7 +2675,11 @@ class VideoWatchService:
                 collect_thumbs=False,
             )
         except Exception as exc:
-            logger.warning("refresh_digest failed for %s (old digest preserved): %s", mkey, exc)
+            logger.warning(
+                "refresh_digest failed for %s (old digest preserved): %s",
+                mkey,
+                format_exc_brief(exc),
+            )
             return {
                 "ok": False,
                 "skipped": False,
@@ -2304,8 +2855,10 @@ class VideoWatchService:
         umo: str = "",
         bill_to_watch_limit: bool | None = None,
         download_timeout_override: float | None = None,
+        watch_budget_s: float | None = None,
     ) -> WatchResult:
         """Resolve any Douyin or Bilibili URL / share text / BV / av / aweme_id and watch it."""
+        ref_started = time.monotonic()
         resolved = await self._parse_and_resolve_ref(ref_or_text, source_channel=source_channel)
 
         mkey = _scoped_media_key_for_ref(resolved)
@@ -2347,6 +2900,11 @@ class VideoWatchService:
                 include_comments=want_comments,
                 comment_count=self.reactive_config.comments_count if want_comments else 0,
             )
+            media_budget_s: float | None = None
+            if watch_budget_s is not None and float(watch_budget_s) > 0:
+                total_b = float(watch_budget_s)
+                rem_after_fetch = total_b - max(0.0, time.monotonic() - ref_started)
+                media_budget_s = max(min(total_b, 10.0), rem_after_fetch)
             result = await self.watch_media(
                 media,
                 depth=depth,
@@ -2358,6 +2916,7 @@ class VideoWatchService:
                 umo=umo,
                 bill_to_watch_limit=bill_to_watch_limit,
                 download_timeout_override=download_timeout_override,
+                watch_budget_s=media_budget_s,
             )
             result.ref = resolved
             return result
@@ -2387,6 +2946,8 @@ class VideoWatchService:
         """`@filter.on_llm_request(priority=100000)` hook: watch Douyin & Bilibili refs and inject W1 hint."""
         if not self.reactive_config.enable:
             return []
+        if self.watch_config is not None and not bool(getattr(self.watch_config, "enabled", True)):
+            return []
         if event is None or req is None:
             return []
         is_group = _is_group_event(event)
@@ -2414,6 +2975,19 @@ class VideoWatchService:
         seen_resolved_keys: set[str] = set()
         if self.reactive_config.auto_inject_on_link and not already_video_injected:
             refs = extract_media_refs_from_event(event)
+            if is_group:
+                if refs:
+                    self._discard_pending_group_card_for_event(event, direct_refs=refs)
+                else:
+                    pending_entry, match_kind = self._consume_pending_group_card_for_event(event)
+                    if pending_entry is not None and pending_entry.refs:
+                        refs = list(pending_entry.refs)
+                        logger.debug(
+                            "Recovered pending group video card via %s (%s:%s)",
+                            match_kind,
+                            refs[0].platform,
+                            refs[0].media_id or "shortlink",
+                        )
             if refs:
                 selected_refs: list[MediaRef] = []
                 seen_keys: set[str] = set()
@@ -2465,13 +3039,23 @@ class VideoWatchService:
                                     )
                                 )
                                 continue
+                        watch_kwargs: dict[str, Any] = {
+                            "source_channel": "reactive",
+                            "collect_thumbs": True,
+                            "umo": "" if scope_key == "default" else scope_key,
+                        }
+                        try:
+                            wsig = inspect.signature(self.watch_ref)
+                            has_wvarkw = any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in wsig.parameters.values()
+                            )
+                            if has_wvarkw or "watch_budget_s" in wsig.parameters:
+                                watch_kwargs["watch_budget_s"] = remaining
+                        except (TypeError, ValueError):
+                            pass
                         watch_res = await asyncio.wait_for(
-                            self.watch_ref(
-                                ref,
-                                source_channel="reactive",
-                                collect_thumbs=True,
-                                umo="" if scope_key == "default" else scope_key,
-                            ),
+                            self.watch_ref(ref, **watch_kwargs),
                             timeout=remaining,
                         )
                         resolved_key = watch_res.digest.media_key or make_media_key(
@@ -2496,7 +3080,7 @@ class VideoWatchService:
                         logger.warning(
                             "Video reactive watch failed for %s: %s",
                             ref.raw_url,
-                            exc,
+                            format_exc_brief(exc),
                         )
                         failures.append((ref, _humanize_watch_failure_reason(exc)))
                         continue
@@ -2695,10 +3279,16 @@ class VideoWatchService:
                 try:
                     rows = await list_fn(limit=15)
                 except Exception as exc:
-                    logger.debug("W1 recent browse lookup skipped: %s", exc)
+                    logger.debug(
+                        "W1 recent browse lookup skipped: %s",
+                        format_exc_brief(exc),
+                    )
                     rows = []
             except Exception as exc:
-                logger.debug("W1 recent browse lookup skipped: %s", exc)
+                logger.debug(
+                    "W1 recent browse lookup skipped: %s",
+                    format_exc_brief(exc),
+                )
                 rows = []
             for row in rows:
                 if not isinstance(row, Mapping):
@@ -2746,7 +3336,10 @@ class VideoWatchService:
                     min_age_seconds=fresh_window_s,
                 )
             except Exception as exc:
-                logger.debug("W1 relevance watch lookup skipped: %s", exc)
+                logger.debug(
+                    "W1 relevance watch lookup skipped: %s",
+                    format_exc_brief(exc),
+                )
                 relevant = []
             for item in relevant:
                 if isinstance(item, Mapping) and _row_is_worth_companion_memory(item):

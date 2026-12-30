@@ -369,7 +369,7 @@ def _set_event_flag(event: Any, key: str, value: bool) -> None:
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.5.6"
+PLUGIN_VERSION = "1.5.7"
 
 
 def build_watch_config(
@@ -491,7 +491,7 @@ def build_watch_config(
         "fallback_provider_ids": und.get("fallback_provider_ids") or [],
         "thinking_mode": str(und.get("thinking_mode") or "inherit").strip().lower(),
         "max_output_tokens": max(2048, _int(und, "max_output_tokens", 4096, lo=2048)),
-        "llm_timeout_s": float(min(300, _int(und, "understanding_timeout_s", 60, lo=10))),
+        "llm_timeout_s": float(min(600, _int(und, "understanding_timeout_s", 60, lo=10))),
         "digest_cache_ttl_s": cache_ttl_hours * 3600,
         "daily_watch_soft_cap": daily_watch_limit,
         "daily_watch_hard_cap": (
@@ -1247,7 +1247,6 @@ class VideoWatchPlugin(Star):
             "watch_config": self.watch_config,
             "proactive_config": self.proactive_config,
             "dm_client": self.dm_client,
-            "bili_dm_client": None,
             "bili_comment_client": self.bili_comment_client,
             "comment_verifier": self.comment_verifier,
             "role_gate": self.role_gate,
@@ -1490,6 +1489,19 @@ class VideoWatchPlugin(Star):
             self.reactive.reactive_config = self.reactive_config
             self.reactive.bridge = self.bridge  # type: ignore[attr-defined]
             self.reactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
+            if (
+                self.reactive_config.ignore_groups
+                or not self.reactive_config.enable
+                or not self.reactive_config.auto_inject_on_link
+                or (
+                    self.watch_config is not None
+                    and not bool(getattr(self.watch_config, "enabled", True))
+                )
+            ):
+                pending_cache = getattr(self.reactive, "pending_group_cards", None)
+                clear_fn = getattr(pending_cache, "clear", None)
+                if callable(clear_fn):
+                    clear_fn()
         if self.proactive is not None:
             self.proactive.watch_config = self.watch_config
             self.proactive.proactive_config = self.proactive_config
@@ -1727,7 +1739,8 @@ class VideoWatchPlugin(Star):
         enabled, auto_inject, ignore_groups = self._reactive_card_hydration_flags()
         if not enabled or not auto_inject:
             return
-        if ignore_groups and _is_group_message_event(event):
+        is_group = _is_group_message_event(event)
+        if ignore_groups and is_group:
             return
         if str(getattr(event, "message_str", "") or "").strip():
             return
@@ -1777,6 +1790,22 @@ class VideoWatchPlugin(Star):
                 msg_list.append(_make_plain_component(hydrated_text))
 
         _set_event_flag(event, "_vw_card_hydrated", True)
+        if is_group and self.reactive is not None:
+            record_fn = getattr(self.reactive, "record_pending_group_card", None)
+            if callable(record_fn):
+                recorded = record_fn(
+                    event,
+                    refs=refs,
+                    card_title=clean_title,
+                    hydrated_text=hydrated_text,
+                )
+                if recorded is not None:
+                    logger.debug(
+                        "[%s] Cached pending group video card (%s:%s) for follow-up",
+                        PLUGIN_NAME,
+                        primary.platform,
+                        primary.media_id or "shortlink",
+                    )
         logger.debug(
             "[%s] Hydrated pure video share card (%s:%s) into event.message_str",
             PLUGIN_NAME,
