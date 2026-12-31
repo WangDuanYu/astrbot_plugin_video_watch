@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.7-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.9-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,16 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.9` 重点更新
+
+- **`search_watched` 支持空/纯泛近期词按时间倒序回溯真实已看记录与工具边界强化（Closes `#72`）**：将 `search_watched` 的 `query` 升级为可选参数（默认 `""`），命中空串或精确全串纯泛近期词（如「最近刷到啥了 / 今天看了什么 / recent」）时直接按时间倒序回溯真实已看/已分享记录（SQL 下推状态与内容过滤 + 分批扫描防大量 `skipped` 或空壳记录饿死真实记录；绝不子串误劫持带主题名词的 FTS5 检索）；并明确 `search_watched` / `video_hot` / `video_browse` 三工具职责边界，杜绝拿全站热榜冒充自己刚刷到的视频。
+- **开启 `bili_following_only` 时 `video_browse` 优先拉取关注 UP 主近 7 天动态并安全兜底（Closes `#72`）**：无关键词浏览 B 站（含 `bilibili`/`all`）且开启仅刷关注时，优先拉取关注 UP 主最新动态（不足 `limit` 绝不混入陌生热门片），严格透传 `CancelledError` / `RateLimitError` / `CaptchaError` 与 B 站风控只读/冷却异常（零降级轰炸热门榜），仅在关注列表为空或非风控瞬时异常时自动兜底热门榜并清晰标明来源。
+
+### `v1.5.8` 重点更新
+
+- **B 站多账号指纹隔离、真实 `b_nut` 补抓与无状态请求防泄漏（Closes `#71`）**：`import_cookies()` 按白名单保留用户导入的真实会话扩展字段（绝不伪造，登出即清，严禁进入匿名头/CDN/CEP/日志）；通过 `last_account_mid` 在直接换号与先登出再换号场景自动清空旧号扩展字段与设备标识并重置拉取时间（同号登出重登保留原 `buvid` 防 VPS 412）；`ensure_buvid()` 在 `/finger/spi` 缺 `b_nut` 时匿名 fail-open 访问首页补抓服务端真实 `b_nut`；全部匿名/扫码/核验请求升级无状态 `httpx.Request` 发送并做 `login_generation` 守卫 jar 快照恢复，彻底杜绝 Cookie Jar 跨号串带或失败核验污染。
+- **物理真实看片心跳拆分（Closes `#71`）**：将原 0ms 连续双 POST 拆分为开看起播 `report_watch_start`（`played_time=0`）与看完收尾 `report_watch_finish`（严格满足 `played_time <= max(1, int(elapsed_s))` 且 `elapsed_s <= 0` 不发假收尾），全面接入主动刷片全部 3 条路径并严守 `dry_run`、非 B 站、纯广告与缓存命中零心跳门禁。
 
 ### `v1.5.7` 重点更新
 
