@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.9-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.10-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,12 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.10` 重点更新
+
+- **主/被动纯广分离与通用决策语义去广（PR `#73` / `#74`）**：区分用户主动点播（`allow_pure_ad_skip=False`）与后台主动刷片（`allow_pure_ad_skip=True`）的纯广处理，对主动刷片提供中性商业/推广元信息且绝不污染共享摘要与用户主动点播；语义广告过滤全面泛化至通用 `DecisionProvider`，支持 JSON 搭便车返回观察/推广字段并加固 Pass-1 纯广晋升与脏值清洗。
+- **多协议原生视频协商、静默丢帧哨兵与 Gemini Files API 守卫（PR `#75`）**：新增 `understanding.video_wire_format`（`auto` / `video_url` / `input_video` / `image_url`）三协议协商与控制台配置；引入离线纯文本静默丢帧哨兵与非 Gemini 原生视频模型支持、比例长超时上界；补齐 19 MiB 内联守卫与 Gemini Files API 超时/清理闭环，并锁定弹窗背景滚动防穿透。
+- **分享计数单一记账口与回退统计加固（PR `#77` + 加固）**：将跨渠道分享 `deliver_cross_channel_share()` 全部计数与 outcomes 收口到 `_tally()` 单一记账口，补齐抖音 `card_only` 与 QQ 纯链接回退失败三态及 `CancelledError` 透传、异常日志密钥脱敏、非原地摘要降级与并发 `inflight_key` 隔离。
 
 ### `v1.5.9` 重点更新
 

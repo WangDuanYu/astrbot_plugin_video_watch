@@ -6,6 +6,7 @@ import asyncio
 import base64
 import inspect
 import json
+import math
 import os
 import re
 import time
@@ -70,6 +71,52 @@ from astrbot.api import logger
 
 MAX_REFS_PER_TURN = 2
 QUOTA_EXEMPT_SOURCES: tuple[str, ...] = ("comment_context", "watchlist")
+REACTIVE_AD_EXEMPT_SOURCES: frozenset[str] = frozenset(
+    (
+        "reactive",
+        "llm_tool",
+        "command_watch",
+        "web_sandbox",
+        "webui_retry",
+        "manual",
+        "manual_share",
+        "comment_context",
+        "refresh",
+    )
+)
+
+
+def is_reactive_watch_source(source_channel: str | None) -> bool:
+    """Return True when a watch is user-initiated (reactive chat, manual command, tool, sandbox, comment-@).
+
+    User-initiated watches must NEVER skip/reject a video for `is_pure_ad`; proactive feed
+    browsing may still skip pure ads to save quota.
+    """
+    src = str(source_channel or "").strip().lower()
+    if not src or src.startswith("proactive"):
+        return False
+    for base in REACTIVE_AD_EXEMPT_SOURCES:
+        if src == base or src.startswith(f"{base}:"):
+            return True
+    return False
+
+
+def neutralize_reactive_sponsored_result(result: WatchResult) -> WatchResult:
+    """Return a new `WatchResult` with `is_pure_ad` downgraded to neutral `is_sponsored=True`.
+
+    Never mutates the input `WatchResult` or its `VideoDigest` in place (immutability safe).
+    """
+    digest = getattr(result, "digest", None)
+    if digest is None or not getattr(digest, "is_pure_ad", False):
+        return result
+    return replace(
+        result,
+        digest=replace(
+            digest,
+            is_sponsored=True,
+            is_pure_ad=False,
+        ),
+    )
 
 
 def is_quota_exempt_source(source_channel: str | None) -> bool:
@@ -1132,6 +1179,20 @@ def build_reactive_override_block(
                 lines.append(f"  - {c}")
         if digest.tags:
             lines.append("标签：" + " ".join(f"#{t.lstrip('#')}" for t in digest.tags[:8]))
+        if getattr(digest, "is_sponsored", False) and not getattr(digest, "is_pure_ad", False):
+            ratio = getattr(digest, "sponsored_ratio", None)
+            if (
+                not isinstance(ratio, bool)
+                and isinstance(ratio, (int, float))
+                and math.isfinite(float(ratio))
+                and float(ratio) > 0
+            ):
+                pct = max(1, min(100, int(round(float(ratio) * 100))))
+                lines.append(
+                    f"商业/推广标记：包含推广或恰饭内容（约 {pct}%）"
+                )
+            else:
+                lines.append("商业/推广标记：包含推广或恰饭内容")
         if digest.confidence == "metadata_only":
             lines.append("（本次仅获取到标题/文案/字幕/评论等文字信息，未实际看到画面。）")
 
@@ -1663,6 +1724,7 @@ class VideoWatchService:
         umo: str = "",
         fallback_reason: str = "",
         watch_budget_s: float | None = None,
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest:
         fn = self.understand_engine.understand
         kwargs: dict[str, Any] = {"analysis_depth": analysis_depth}
@@ -1693,6 +1755,8 @@ class VideoWatchService:
                 and (has_varkw or "watch_budget_s" in sig.parameters)
             ):
                 kwargs["watch_budget_s"] = float(watch_budget_s)
+            if not allow_pure_ad_skip and (has_varkw or "allow_pure_ad_skip" in sig.parameters):
+                kwargs["allow_pure_ad_skip"] = False
         except (TypeError, ValueError):
             pass
         return await fn(media, **kwargs)
@@ -2109,6 +2173,7 @@ class VideoWatchService:
         *,
         eff_depth: AnalysisDepth,
         collect_thumbs: bool,
+        source_channel: str = "proactive",
         persona_taste_profile: str = "",
         taste_provider_id: str = "",
         umo: str = "",
@@ -2117,6 +2182,7 @@ class VideoWatchService:
     ) -> tuple[VideoDigest, list[Path]]:
         """Download media/note assets into a temp workdir, run multimodal understanding, and cache thumbs."""
         dl_started = time.monotonic()
+        allow_pure_ad_skip = not is_reactive_watch_source(source_channel)
         mkey = _scoped_media_key_for_media(media)
         provider = self._provider_for_platform(media.platform)
         eff_profile, eff_taste_pid = await self._resolve_persona_taste_and_provider(
@@ -2172,6 +2238,7 @@ class VideoWatchService:
                     taste_provider_id=eff_taste_pid,
                     umo=umo,
                     watch_budget_s=_remaining_understand_budget(),
+                    allow_pure_ad_skip=allow_pure_ad_skip,
                 )
             else:
                 eff_max_bytes = (
@@ -2302,6 +2369,7 @@ class VideoWatchService:
                         taste_provider_id=eff_taste_pid,
                         umo=umo,
                         watch_budget_s=eff_understand_budget,
+                        allow_pure_ad_skip=allow_pure_ad_skip,
                     )
                 elif local_audio_path is not None:
                     try:
@@ -2316,6 +2384,7 @@ class VideoWatchService:
                             umo=umo,
                             fallback_reason=dl_exc_note,
                             watch_budget_s=eff_understand_budget,
+                            allow_pure_ad_skip=allow_pure_ad_skip,
                         )
                     except Exception as exc:
                         logger.debug(
@@ -2346,6 +2415,7 @@ class VideoWatchService:
                             umo=umo,
                             fallback_reason=fallback_reason,
                             watch_budget_s=eff_understand_budget,
+                            allow_pure_ad_skip=allow_pure_ad_skip,
                         )
                     except Exception as exc:
                         logger.debug(
@@ -2421,6 +2491,7 @@ class VideoWatchService:
             media,
             eff_depth=eff_depth,
             collect_thumbs=collect_thumbs,
+            source_channel=source_channel,
             persona_taste_profile=persona_taste_profile,
             taste_provider_id=taste_provider_id,
             umo=umo,
@@ -2673,6 +2744,7 @@ class VideoWatchService:
                 media,
                 eff_depth=eff_depth,
                 collect_thumbs=False,
+                source_channel="refresh",
             )
         except Exception as exc:
             logger.warning(
@@ -2741,7 +2813,11 @@ class VideoWatchService:
                     author_id=media.author.uid,
                 )
         except Exception as exc:
-            logger.warning("save_refreshed_digest failed for %s (old digest preserved): %s", mkey, exc)
+            logger.warning(
+                "save_refreshed_digest failed for %s (old digest preserved): %s",
+                mkey,
+                format_exc_brief(exc),
+            )
             return {
                 "ok": False,
                 "skipped": False,
@@ -2883,8 +2959,9 @@ class VideoWatchService:
                     ref=resolved,
                 )
 
-        # Deduplicate concurrent in-flight watches for the same page-scoped media_key
-        inflight_key = f"{mkey}:{depth or self.watch_config.analysis_depth}:{force_refresh}"
+        # Deduplicate concurrent in-flight watches for the same page-scoped media_key + ad-skip mode
+        ad_skip_flag = int(not is_reactive_watch_source(source_channel))
+        inflight_key = f"{mkey}:{depth or self.watch_config.analysis_depth}:{force_refresh}:{ad_skip_flag}"
         existing_task = self._inflight.get(inflight_key)
         if existing_task is not None and not existing_task.done():
             return await asyncio.shield(existing_task)
@@ -3031,11 +3108,13 @@ class VideoWatchService:
                                     limit=self.reactive_config.max_chat_keyframes,
                                 )
                                 results.append(
-                                    WatchResult(
-                                        digest=cached,
-                                        thumb_paths=thumbs,
-                                        from_cache=True,
-                                        ref=ref,
+                                    neutralize_reactive_sponsored_result(
+                                        WatchResult(
+                                            digest=cached,
+                                            thumb_paths=thumbs,
+                                            from_cache=True,
+                                            ref=ref,
+                                        )
                                     )
                                 )
                                 continue
@@ -3064,10 +3143,10 @@ class VideoWatchService:
                         if resolved_key in seen_resolved_keys:
                             continue
                         seen_resolved_keys.add(resolved_key)
-                        if watch_res.digest.is_pure_ad:
-                            failures.append((ref, "内容主要是推广广告"))
-                        else:
-                            results.append(watch_res)
+                        # Reactive watches NEVER reject a user-shared video for `is_pure_ad`
+                        # and NEVER fabricate a "点开没看成" failure for the LLM.
+                        watch_res = neutralize_reactive_sponsored_result(watch_res)
+                        results.append(watch_res)
                     except asyncio.TimeoutError:
                         logger.warning(
                             "Video reactive watch timed out after %.1fs for %s",

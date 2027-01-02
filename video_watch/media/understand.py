@@ -46,7 +46,11 @@ from ..models import (
     VideoDigest,
     VideoMedia,
     WatchConfig,
+    _safe_bool,
+    _safe_optional_bool,
+    _safe_optional_ratio,
     make_media_key,
+    normalize_persona_affinity,
 )
 from ..network import resolve_httpx_proxy_kwargs
 from ..providers.base import MediaTooLargeError
@@ -66,6 +70,8 @@ from ..decision_client import (
 from ..usage_tracker import record_llm_call
 from .ad_filter import (
     AdFilterResult,
+    _PURE_AD_RATIO_THRESHOLD,
+    _is_exempt_topic_title,
     filter_sponsored_segments,
     filter_sponsored_segments_async,
 )
@@ -144,6 +150,7 @@ _UNSUPPORTED_MEDIA_MARKERS: tuple[str, ...] = (
     "unsupported content type",
     "invalid content type",
     "input_audio",
+    "input_video",
     "11101",
     "video/mp4",
     "video_url",
@@ -157,9 +164,11 @@ _UNSUPPORTED_MEDIA_MARKERS: tuple[str, ...] = (
 
 _HTTP_422_MEDIA_CUES: tuple[str, ...] = (
     "video_url",
+    "input_video",
     "video/mp4",
     "video",
     "image_url",
+    "input_image",
     "image/",
     "image",
     "input_audio",
@@ -178,6 +187,7 @@ _HTTP_422_MEDIA_CUES: tuple[str, ...] = (
 
 _UNSUPPORTED_VIDEO_MARKERS: tuple[str, ...] = (
     "video_url",
+    "input_video",
     "unknown variant",
     "does not support video",
     "video/mp4",
@@ -185,12 +195,71 @@ _UNSUPPORTED_VIDEO_MARKERS: tuple[str, ...] = (
     "unsupported content type",
     "invalid content type",
     "unprocessable entity",
+    "video silent-drop",
 )
 
-OpenAIVideoWireFormat = Literal["video_url", "image_url"]
+OpenAIVideoWireFormat = Literal["video_url", "input_video", "image_url"]
 OPENAI_VIDEO_WIRE_VIDEO_URL: OpenAIVideoWireFormat = "video_url"
+OPENAI_VIDEO_WIRE_INPUT_VIDEO: OpenAIVideoWireFormat = "input_video"
 OPENAI_VIDEO_WIRE_IMAGE_URL: OpenAIVideoWireFormat = "image_url"
+VALID_OPENAI_VIDEO_WIRES: tuple[OpenAIVideoWireFormat, ...] = (
+    OPENAI_VIDEO_WIRE_VIDEO_URL,
+    OPENAI_VIDEO_WIRE_INPUT_VIDEO,
+    OPENAI_VIDEO_WIRE_IMAGE_URL,
+)
 DEFAULT_OPENAI_VIDEO_WIRE_CACHE_MAX_ENTRIES = 256
+DEFAULT_OPENAI_VIDEO_WIRE_CACHE_TTL_S = 6 * 3600.0
+DEFAULT_SILENT_VIDEO_DROP_MARGIN_TOKENS = 64
+GEMINI_FILES_API_THRESHOLD_BYTES = 15 * 1024 * 1024
+GEMINI_FILES_API_MAX_BYTES = 100 * 1024 * 1024
+GEMINI_INLINE_SAFE_ENCODED_CAP_BYTES = 19 * 1024 * 1024  # ~19.92 MB < 20 MB Gemini inline ceiling
+DEFAULT_GEMINI_FILES_API_UNSUPPORTED_TTL_S = 1800.0
+
+_CJK_COMPACT_TOKENIZER_MODELS: tuple[str, ...] = (
+    "qwen",
+    "glm",
+    "doubao",
+    "seed",
+    "kimi",
+    "moonshot",
+    "internvl",
+    "minicpm",
+    "deepseek",
+    "yi-",
+    "baichuan",
+    "hunyuan",
+    "ernie",
+    "step-",
+)
+_O200K_FAMILY_MODEL_TOKENS: tuple[str, ...] = (
+    "gpt-",
+    "gpt4",
+    "o1",
+    "o3",
+    "o4",
+    "claude",
+)
+
+
+class _OpenAIVideoSilentDropError(ValueError):
+    """Structured silent-drop exception distinguishing confirmed all-wire failure from pinned/aborted runs."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        confirmed_all_wires: bool,
+        is_pinned: bool = False,
+        transient_cause: Exception | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.confirmed_all_wires = bool(confirmed_all_wires)
+        self.is_pinned = bool(is_pinned)
+        self.transient_cause = transient_cause
+
+
+class _GeminiFilesApiInlineFallbackNeeded(ValueError):
+    """Raised only when Files API failed/skipped and raw video exceeds inline Base64 cap."""
 
 _GEMINI_MODEL_FAMILY_RE = re.compile(
     r"(?:^|[^a-z0-9])gemini(?:\d*(?:$|[^a-z0-9]))",
@@ -210,14 +279,14 @@ _NON_RETRYABLE_WIRE_ERROR_MARKERS: tuple[str, ...] = (
 )
 
 _OPENAI_VIDEO_WIRE_ERROR_MARKERS: tuple[str, ...] = (
-    "video_url", "image_url", "unknown variant", "invalid content type",
-    "unsupported content type", "unsupported mime", "invalid mime", "mime type",
-    "mime_type", "unsupported media", "invalid media", "invalid image",
-    "unsupported image", "cannot identify image", "video/mp4",
-    "does not support video", "unsupported format", "invalid format",
-    "input should be", "is not one of", "empty media", "no media",
-    "missing media", "empty video", "no video", "missing video",
-    "empty image", "no image", "missing image", "empty content",
+    "video_url", "input_video", "image_url", "input_image", "unknown variant",
+    "invalid content type", "unsupported content type", "unsupported mime",
+    "invalid mime", "mime type", "mime_type", "unsupported media",
+    "invalid media", "invalid image", "unsupported image",
+    "cannot identify image", "video/mp4", "does not support video",
+    "unsupported format", "invalid format", "input should be", "is not one of",
+    "empty media", "no media", "missing media", "empty video", "no video",
+    "missing video", "empty image", "no image", "missing image", "empty content",
 )
 
 _NON_MEDIA_PARAM_ERROR_MARKERS: tuple[str, ...] = (
@@ -296,9 +365,24 @@ _MULTIMODAL_NAME_RE = re.compile(
     r"vl\d*|vision|omni|multimodal|gemini\d*|"
     r"gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|"
     r"claude-3|claude-4|claude-(?:sonnet|opus|haiku)-4|"
-    r"internvl|minicpm-v|llava|pixtral|cogvlm|"
-    r"glm-[45](?:\.\d+)?v|qvq|video|"
+    r"internvl\d*|minicpm-[vo]|llava|pixtral|cogvlm|"
+    r"glm-[45](?:\.\d+)?v|glm-4v|qvq|video|"
+    r"doubao-seed|seed-1[.-][56]|seed-vl|"
+    r"step-1[vo]|yi-vision|llama-4|gemma-3|nova-(?:pro|lite|premier)|"
     r"kimi-k2\.[5-9]|qwen3\.[5-9]|qwen[4-9]|grok"
+    r")(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+# Mainstream multimodal model families that natively understand video input.
+_NATIVE_VIDEO_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:"
+    r"gemini\d*|video|omni|"
+    r"qwen(?:2(?:\.5)?|3(?:\.\d+)?)?-(?:vl|omni)|qwen-vl|qwen3\.[5-9]|qwen[4-9]|"
+    r"doubao-(?:1[.-]5-)?vision|doubao-seed|seed-1[.-][56]|seed-vl|"
+    r"glm-4\.[5-9]v|glm-4v-plus|glm-[5-9](?:\.\d+)?v|"
+    r"kimi-k2\.[5-9]|"
+    r"internvl(?:2\.5|[3-9])|minicpm-[vo]"
     r")(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
@@ -351,55 +435,18 @@ def resolve_inline_video_encoded_cap(
         return min(hard_cap, max(target_encoded, target_cap))
     return hard_cap
 
-_VISION_REFUSAL_MARKERS: tuple[str, ...] = (
-    "无法直接查看",
-    "无法查看视频",
-    "无法分析视频",
-    "无法观看视频",
-    "看不到图片",
-    "看不到画面",
-    "看不到视频",
-    "无法看到图片",
-    "无法看到画面",
-    "无法看见",
-    "无法识别图片",
-    "没有看到画面",
-    "没有看到视频",
-    "没有收到图片",
-    "未收到图片",
-    "未收到视频",
-    "请提供图片",
-    "无法访问链接",
-    "打不开链接",
-    "仅根据标题",
-    "仅凭标题",
-    "只看到标题",
-    "根据标题推测",
-    "无法直接观看",
-    "cannot view images",
-    "cannot view the image",
-    "cannot watch videos",
-    "can't watch videos",
-    "unable to view",
-    "unable to watch",
-    "unable to see",
-    "no image provided",
-    "no video provided",
-    "didn't receive the image",
-    "did not receive any image",
-    "based only on the title",
-    "don't have access to view",
-    "do not have the ability to view",
-    "as an ai text model",
-    "已移除图片并重试",
-    "移除图片并重试",
-)
-
-# Prose cues indicating a model mixed an apology/blind guess outside JSON.
-_MIXED_PROSE_BLIND_RE = re.compile(
+# Narrow non-JSON fallback refusal pattern (only used when model fails to emit
+# structured JSON `visual_observed: bool` or wraps JSON in unverified apology prose).
+_NON_JSON_VISION_REFUSAL_RE = re.compile(
     r"(?:"
-    r"(?:抱歉|遗憾|注意|说明).{0,24}(?:看不|没看|无法看|未收到|没收到|只能根据|仅根据|仅凭|推测|猜测)"
-    r"|(?:sorry|note|unfortunately).{0,32}(?:cannot|can't|unable|no\s+(?:image|video)|only\s+based\s+on|guess)"
+    r"(?:无法|不能|没(?:有)?|未)(?:直接)?(?:查看|观看|识别|分析|看到|看见|收到|访问).{0,6}(?:图片|画面|视频|链接)"
+    r"|看不到(?:图片|画面|视频)|请提供图片|打不开链接"
+    r"|(?:仅凭|仅根据|只看到|只能根据|根据)标题(?:推测|猜测)?"
+    r"|(?:cannot|can't|unable\s+to)\s+(?:view|watch|see|analyze)\b"
+    r"|(?:no|did(?:n't|\s+not)\s+receive(?:\s+any)?)\s+(?:the\s+|any\s+)?(?:image|video)s?\b"
+    r"|based\s+only\s+on\s+the\s+title"
+    r"|don't\s+have\s+(?:access|the\s+ability)\s+to\s+view"
+    r"|as\s+an\s+ai\s+text\s+model"
     r")",
     re.IGNORECASE,
 )
@@ -435,7 +482,10 @@ _SYSTEM_PROMPT = (
     "- impression (string): 1-2句鲜活具体的整体观感与最令人印象深刻的记忆点。\n"
     "- timeline (list[object]): 按时间排列的关键节点数组，每项为 {\"at\": 整数秒, \"text\": \"具体事件/原话/数字/反转\"}（最多8条，禁止空话）。\n"
     "- audio_status (string): \"speech\" | \"music_only\" | \"silent\" | \"inaudible\"。\n"
-    "- persona_affinity (string, 可选): \"love\" | \"like\" | \"neutral\" | \"dislike\"。当提示词给出【当前生效角色人格偏好参考】时，按该角色的性格、兴趣与雷点判断契合度（即使制作精良，不合该角色胃口也应填 \"neutral\" 或 \"dislike\"）；未给出角色偏好时可按普遍观感填写或留空。\n"
+    "- visual_observed (boolean): 仅当你实际清晰看到视频画面/关键帧/图片内容时填 true；若未收到视觉画面或仅能凭标题/字幕/文案推断，必须填 false。\n"
+    "- is_sponsored (boolean, 可选): 视频是否包含明显的商业赞助口播、品牌推广、恰饭带货或纯广告内容（true/false；仅客观记录，仍照常完整总结视频内容）。\n"
+    "- sponsored_ratio (number, 可选): 0.0 到 1.0，商业推广/恰饭内容大致占整条视频的比例（无推广填 0.0，整条纯广填 1.0）。\n"
+    "- persona_affinity (string, 严格小写枚举, 可选): 仅可填写 \"love\" | \"like\" | \"neutral\" | \"dislike\"（禁止自由发挥长句）。当提示词给出【当前生效角色人格偏好参考】时，按该角色的性格、兴趣与雷点判断契合度（即使制作精良，不合该角色胃口也应填 \"neutral\" 或 \"dislike\"）；未给出角色偏好时可按普遍观感填写或留空。\n"
     "- self_score (number): 1.0 到 10.0 的评分，请始终给出数值；给出角色偏好时代表“该角色本人有多喜欢/想看这条视频”（而非泛泛的制作工业分）且需与 persona_affinity 方向一致，未给出角色偏好时按内容质量与趣味性给出客观评分。\n"
     "- taste_reason (string, 可选, ≤120字): 用一句具体的话解释给出该喜好判断与 self_score 的原因——给出角色偏好时贴合该角色视角说清吸引点或劝退点，未给出时客观说明亮点或不足（勿写空话）。\n"
     "- visual_highlights (list[string]): 每条以 [画面] 或 [帧N] 开头记录具体可见画面、字幕或细节。\n"
@@ -604,6 +654,10 @@ def is_openai_video_wire_error(err: Any) -> bool:
 
 def is_unsupported_video_error(err: Any) -> bool:
     """Detect HTTP 422 / schema / modality rejections for native video (`video_url` / `image_url` / `video/mp4`)."""
+    if isinstance(err, _OpenAIVideoSilentDropError):
+        return bool(err.confirmed_all_wires and not err.is_pinned)
+    if isinstance(err, _GeminiFilesApiInlineFallbackNeeded):
+        return False
     status = _extract_error_status_code(err)
     if status == 422:
         return True
@@ -676,10 +730,35 @@ def is_transient_provider_error(err: Any) -> bool:
     return any(marker in text for marker in _TRANSIENT_PROVIDER_ERROR_MARKERS)
 
 
+def _redact_secret_text(text: str) -> str:
+    """Mask API keys / Bearer tokens / key query params in log-safe exception text."""
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    cleaned = re.sub(
+        r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)([^\s,;'\"\]\)]+)",
+        r"\1***",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?i)((?:x-goog-api-key|api[-_]?key|access[-_]?token|token)\s*[:=]\s*)([^\s&,;'\"\]\)]+)",
+        r"\1***",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?i)([?&](?:key|api_key|api-key|access_token|token)=)([^&\s'\"\]\)]+)",
+        r"\1***",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}", "Bearer ***", cleaned)
+    cleaned = re.sub(r"\bAIza[0-9A-Za-z_-]{16,}\b", "***", cleaned)
+    return cleaned
+
+
 def format_exc_brief(exc: BaseException) -> str:
-    """Format an exception with non-empty type name fallback (avoids blank `TimeoutError` logs)."""
+    """Format an exception with non-empty type name fallback and secret redaction."""
     cls_name = type(exc).__name__
-    text = str(exc).strip()
+    text = _redact_secret_text(str(exc).strip())
     if not text:
         return cls_name
     if text.lower().startswith(cls_name.lower()):
@@ -741,8 +820,12 @@ def _compute_tier1_watch_budget(
         max_tier2_reserve = min(ceiling, 120.0)
         tier2_ratio = 0.45
     else:
-        max_tier1 = float(base_tier1_budget_s)
-        max_tier2_reserve = min(ceiling, 45.0)
+        extra_hops = max(0, min(int(route_count) - 1, 1))
+        max_tier1 = max(
+            float(base_tier1_budget_s),
+            ceiling + DEFAULT_TIER1_SHORT_VIABLE_HOP_S * extra_hops,
+        )
+        max_tier2_reserve = min(ceiling, 60.0 if ceiling > 60.0 else 45.0)
         tier2_ratio = 0.40
 
     if rem >= 2.0 * min_viable:
@@ -783,26 +866,40 @@ def _compute_tier23_hop_timeout(
 
 
 def detect_vision_refusal(text: str, *, expect_visual: bool = True) -> str | None:
-    """Detect empty output, model refusal, prose-wrapped blind guesses, or silent `[Image]` strip."""
+    """Detect empty output, structured `visual_observed: false`, media-drop echoes, or non-JSON refusals.
+
+    Prioritizes structured JSON `visual_observed` (zero static wordlist matching on clean JSON),
+    falling back to a narrow refusal regex ONLY for non-JSON degraded responses, unverified
+    prose wrapped around JSON, or legacy JSON lacking both `visual_observed` and `visual_highlights`.
+    """
     cleaned = (text or "").strip()
     if not cleaned:
         return "empty_response"
     lower = cleaned.lower()
-    for marker in _VISION_REFUSAL_MARKERS:
-        if marker in lower:
-            return f"refusal:{marker}"
+    if "移除图片并重试" in cleaned:
+        return "media_drop_retry_echo"
     if expect_visual and "[image]" in lower and len(cleaned) < 220:
         return "silent_image_strip_echo"
 
-    # Reject prose-wrapped mixed responses around JSON when blind/refusal cues appear outside JSON.
     parsed_obj, surrounding_prose = _split_json_and_surrounding_prose(cleaned)
-    if parsed_obj is not None and surrounding_prose:
-        prose_low = surrounding_prose.lower()
-        for marker in _VISION_REFUSAL_MARKERS:
-            if marker in prose_low:
-                return f"mixed_prose_refusal:{marker}"
-        if expect_visual and _MIXED_PROSE_BLIND_RE.search(surrounding_prose):
-            return "mixed_prose_refusal:blind_cue"
+    if parsed_obj is not None:
+        vis_obs = _safe_optional_bool(parsed_obj.get("visual_observed"))
+        if expect_visual and vis_obs is False:
+            return "structured_visual_not_observed"
+        if vis_obs is True:
+            return None
+        if surrounding_prose and _NON_JSON_VISION_REFUSAL_RE.search(surrounding_prose):
+            return "mixed_prose_refusal"
+        # Legacy JSON without `visual_observed`: only inspect summary if no visual_highlights were observed
+        if expect_visual and not _as_clean_list(parsed_obj.get("visual_highlights")):
+            summary_txt = str(parsed_obj.get("summary") or "")
+            if summary_txt and _NON_JSON_VISION_REFUSAL_RE.search(summary_txt):
+                return "legacy_json_refusal"
+        return None
+
+    # Degraded non-JSON plain-text response: narrow fallback check
+    if _NON_JSON_VISION_REFUSAL_RE.search(cleaned):
+        return "non_json_refusal"
     return None
 
 
@@ -985,6 +1082,7 @@ def infer_provider_modalities(provider: Any) -> list[str]:
     explicit_vision = _explicit_provider_flag(provider, "supports_vision", "vision")
     explicit_video = _explicit_provider_flag(provider, "supports_video", "video")
     declared = get_provider_modalities(provider)
+    model_name = _get_provider_model(provider).lower()
 
     if declared is not None:
         mods = set(declared)
@@ -998,6 +1096,13 @@ def infer_provider_modalities(provider: Any) -> list[str]:
             mods.discard("video")
         elif explicit_video is True:
             mods.add("video")
+        elif (
+            ("image" in mods or "vision" in mods)
+            and model_name
+            and not _is_known_text_only_name(model_name)
+            and _NATIVE_VIDEO_NAME_RE.search(model_name)
+        ):
+            mods.add("video")
         if not mods:
             mods.add("text")
         ordered = [m for m in _CANONICAL_MODALITY_ORDER if m in mods]
@@ -1007,7 +1112,6 @@ def infer_provider_modalities(provider: Any) -> list[str]:
     if explicit_vision is False:
         return ["text"]
 
-    model_name = _get_provider_model(provider).lower()
     if is_known_text_only_model(provider):
         return ["text"]
 
@@ -1021,7 +1125,8 @@ def infer_provider_modalities(provider: Any) -> list[str]:
         mods_list = ["text", "image"]
         if explicit_video is True or (
             explicit_video is not False
-            and any(tok in model_name for tok in ("video", "omni"))
+            and bool(model_name)
+            and bool(_NATIVE_VIDEO_NAME_RE.search(model_name))
         ):
             mods_list.append("video")
         return mods_list
@@ -1066,6 +1171,129 @@ def is_gemini_native_provider(provider: Any) -> bool:
     return True
 
 
+def gemini_provider_supports_files_api(provider: Any) -> bool:
+    """Return True when a Gemini native provider exposes a callable `client.files.upload` API."""
+    if not is_gemini_native_provider(provider):
+        return False
+    client = getattr(provider, "client", None)
+    files_api = getattr(client, "files", None)
+    if files_api is None:
+        aio = getattr(client, "aio", None)
+        files_api = getattr(aio, "files", None)
+    return callable(getattr(files_api, "upload", None))
+
+
+def _validate_provider_endpoint_url(provider: Any) -> None:
+    """Validate provider endpoint URL scheme/host and reject embedded credentials (anti-SSRF/leak)."""
+    if provider is None:
+        return
+    raw = ""
+    cfg = _provider_config_mapping(provider)
+    for key in ("api_base", "base_url", "endpoint", "url"):
+        val = cfg.get(key)
+        if isinstance(val, str) and val.strip():
+            raw = val.strip()
+            break
+    if not raw:
+        client = getattr(provider, "client", None)
+        base_url = getattr(client, "base_url", None)
+        if base_url is not None:
+            raw = str(base_url).strip()
+    if not raw:
+        return
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("Provider endpoint URL contains control characters")
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        raise ValueError("Provider endpoint URL is malformed") from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Provider endpoint scheme unsupported: {scheme!r}")
+    if not parsed.hostname:
+        raise ValueError("Provider endpoint missing hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Provider endpoint must not embed username/password credentials")
+
+
+def _get_provider_endpoint(provider: Any) -> str:
+    """Extract normalized `scheme://host[:port]/path` endpoint identifier for LRU caching."""
+    if provider is None:
+        return ""
+    raw = ""
+    cfg = _provider_config_mapping(provider)
+    for key in ("api_base", "base_url", "endpoint", "url"):
+        val = cfg.get(key)
+        if isinstance(val, str) and val.strip():
+            raw = val.strip()
+            break
+    if not raw:
+        client = getattr(provider, "client", None)
+        base_url = getattr(client, "base_url", None)
+        if base_url is not None:
+            raw = str(base_url).strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        if parsed.scheme and parsed.hostname:
+            host = parsed.hostname.lower()
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = ""
+            try:
+                if parsed.port is not None:
+                    port = f":{parsed.port}"
+            except ValueError:
+                port = ""
+            path = (parsed.path or "").rstrip("/")
+            return f"{parsed.scheme.lower()}://{host}{port}{path}"
+    except Exception:
+        pass
+    no_frag = raw.split("#", 1)[0].split("?", 1)[0]
+    if "://" in no_frag:
+        scheme_part, rest = no_frag.split("://", 1)
+        if "@" in rest:
+            rest = rest.split("@", 1)[1]
+        no_frag = f"{scheme_part}://{rest}"
+    elif "@" in no_frag:
+        no_frag = no_frag.split("@", 1)[1]
+    return no_frag.rstrip("/").lower()
+
+
+def _provider_has_chat_completions(provider: Any) -> bool:
+    client = getattr(provider, "client", None)
+    chat = getattr(client, "chat", None)
+    completions = getattr(chat, "completions", None)
+    return completions is not None and callable(getattr(completions, "create", None))
+
+
+def _provider_has_responses_api(provider: Any) -> bool:
+    client = getattr(provider, "client", None)
+    responses = getattr(client, "responses", None)
+    return responses is not None and callable(getattr(responses, "create", None))
+
+
+def _provider_prefers_responses_api(provider: Any) -> bool:
+    """Return True when an OpenAI-compat provider should dispatch via `client.responses.create`."""
+    if not _provider_has_responses_api(provider):
+        return False
+    if not _provider_has_chat_completions(provider):
+        return True
+    cfg = _provider_config_mapping(provider)
+    if cfg.get("use_responses_api") is True:
+        return True
+    api_mode = str(cfg.get("api_mode") or "").strip().lower()
+    if api_mode == "responses":
+        return True
+    if "responses" in _get_provider_type(provider):
+        return True
+    endpoint = _get_provider_endpoint(provider).lower()
+    if endpoint.endswith("/responses"):
+        return True
+    return False
+
+
 def is_openai_compat_video_provider(provider: Any) -> bool:
     """Identify OpenAI-compat (non-Google-GenAI, non-Anthropic) providers eligible for native video."""
     if is_gemini_native_provider(provider):
@@ -1076,10 +1304,7 @@ def is_openai_compat_video_provider(provider: Any) -> bool:
         return False
     if not provider_supports_video(provider):
         return False
-    client = getattr(provider, "client", None)
-    chat = getattr(client, "chat", None)
-    completions = getattr(chat, "completions", None)
-    return completions is not None and hasattr(completions, "create")
+    return _provider_has_chat_completions(provider) or _provider_has_responses_api(provider)
 
 
 def is_gemini_family_model(model_name: str) -> bool:
@@ -1090,19 +1315,49 @@ def is_gemini_family_model(model_name: str) -> bool:
     return bool(_GEMINI_MODEL_FAMILY_RE.search(cleaned))
 
 
+def _resolve_video_wire_override(
+    provider: Any = None,
+    config: WatchConfig | None = None,
+) -> OpenAIVideoWireFormat | None:
+    """Return explicit `video_url|input_video|image_url` override when configured (None for `auto`)."""
+    candidates: list[Any] = []
+    if provider is not None:
+        cfg = _provider_config_mapping(provider)
+        if cfg.get("video_wire_format"):
+            candidates.append(cfg.get("video_wire_format"))
+        if getattr(provider, "video_wire_format", None):
+            candidates.append(getattr(provider, "video_wire_format", None))
+    if config is not None:
+        candidates.append(getattr(config, "video_wire_format", "auto"))
+    for raw in candidates:
+        cleaned = str(raw or "").strip().lower()
+        if cleaned in VALID_OPENAI_VIDEO_WIRES:
+            return cleaned  # type: ignore[return-value]
+    return None
+
+
 def resolve_default_openai_video_wire(
     provider: Any = None,
     *,
     model_name: str = "",
     provider_id: str = "",
+    protocol: str | None = None,
 ) -> OpenAIVideoWireFormat:
     """Select the initial OpenAI-compat video wire format before cache lookup.
 
+    - When `protocol` is omitted/`None`, auto-detects Responses API preference from `provider`.
+    - Explicit `protocol="responses"` selects `input_video`; explicit `protocol="chat"` strictly
+      forces chat-completions wire selection (never overridden by provider Responses preference).
     - Gemini-family models hosted behind OpenAI-compat relays prefer `image_url`
-      carrying `data:video/mp4;base64,...` (standard for Gemini OpenAI gateways).
-    - All other OpenAI-compat video models (Qwen-VL, Doubao, GLM-4V, vLLM, SGLang,
-      non-Gemini OpenRouter, etc.) keep standard `video_url` as primary.
+      carrying `data:video/mp4;base64,...` (avoids HTTP 200 silent drops on Gemini relays).
+    - All other OpenAI-compat video models (Qwen2.5/3-VL, Doubao, GLM-4.5V+, Kimi K2.5,
+      InternVL3, vLLM, SGLang, OpenRouter, custom proxies) keep standard `video_url` primary.
     """
+    eff_proto = str(protocol or "").strip().lower()
+    if not eff_proto and provider is not None and _provider_prefers_responses_api(provider):
+        eff_proto = "responses"
+    if eff_proto == "responses":
+        return OPENAI_VIDEO_WIRE_INPUT_VIDEO
     model = str(
         model_name or (_get_provider_model(provider) if provider is not None else "") or ""
     ).strip()
@@ -1121,19 +1376,231 @@ def resolve_default_openai_video_wire(
 
 
 def _alternate_openai_video_wire(wire: OpenAIVideoWireFormat) -> OpenAIVideoWireFormat:
-    return (
-        OPENAI_VIDEO_WIRE_VIDEO_URL
-        if wire == OPENAI_VIDEO_WIRE_IMAGE_URL
-        else OPENAI_VIDEO_WIRE_IMAGE_URL
-    )
+    if wire == OPENAI_VIDEO_WIRE_IMAGE_URL:
+        return OPENAI_VIDEO_WIRE_VIDEO_URL
+    if wire == OPENAI_VIDEO_WIRE_INPUT_VIDEO:
+        return OPENAI_VIDEO_WIRE_VIDEO_URL
+    return OPENAI_VIDEO_WIRE_IMAGE_URL
+
+
+def _is_input_video_hint(
+    *,
+    endpoint: str = "",
+    model_name: str = "",
+    err_text: str = "",
+) -> bool:
+    err_low = str(err_text or "").lower()
+    if "input_video" in err_low:
+        return True
+    ep_low = str(endpoint or "").lower()
+    if any(tok in ep_low for tok in ("volces.com", "volcengine", "/ark/", "ark.", "/responses")):
+        return True
+    model_low = str(model_name or "").lower()
+    if model_low.startswith(("ep-", "doubao-seed", "seed-1")):
+        return True
+    return False
+
+
+def _fallback_openai_video_wires(
+    primary: OpenAIVideoWireFormat,
+    *,
+    protocol: str = "chat",
+    endpoint: str = "",
+    model_name: str = "",
+    err_text: str = "",
+) -> list[OpenAIVideoWireFormat]:
+    """Build ordered fallback wire candidates for 3-wire OpenAI-compat negotiation."""
+    if protocol == "responses":
+        order: tuple[OpenAIVideoWireFormat, ...] = (
+            OPENAI_VIDEO_WIRE_INPUT_VIDEO,
+            OPENAI_VIDEO_WIRE_VIDEO_URL,
+            OPENAI_VIDEO_WIRE_IMAGE_URL,
+        )
+        return [w for w in order if w != primary]
+    if primary == OPENAI_VIDEO_WIRE_INPUT_VIDEO:
+        return [OPENAI_VIDEO_WIRE_VIDEO_URL, OPENAI_VIDEO_WIRE_IMAGE_URL]
+    if primary == OPENAI_VIDEO_WIRE_IMAGE_URL:
+        if "input_video" in str(err_text or "").lower():
+            return [OPENAI_VIDEO_WIRE_INPUT_VIDEO, OPENAI_VIDEO_WIRE_VIDEO_URL]
+        return [OPENAI_VIDEO_WIRE_VIDEO_URL]
+    # Primary was video_url: try input_video when hinted (Responses / Ark / error),
+    # otherwise single-retry image_url to avoid extra wasted round-trips on image-only endpoints.
+    if _is_input_video_hint(endpoint=endpoint, model_name=model_name, err_text=err_text):
+        return [OPENAI_VIDEO_WIRE_INPUT_VIDEO, OPENAI_VIDEO_WIRE_IMAGE_URL]
+    return [OPENAI_VIDEO_WIRE_IMAGE_URL]
 
 
 def _build_openai_video_media_part(
-    wire: OpenAIVideoWireFormat, data_uri: str
+    wire: OpenAIVideoWireFormat,
+    data_uri: str,
+    *,
+    protocol: str = "chat",
 ) -> dict[str, Any]:
+    if protocol == "responses":
+        if wire == OPENAI_VIDEO_WIRE_INPUT_VIDEO:
+            return {"type": "input_video", "video_url": data_uri}
+        if wire == OPENAI_VIDEO_WIRE_IMAGE_URL:
+            return {"type": "input_image", "image_url": data_uri}
+        return {"type": "video_url", "video_url": {"url": data_uri}}
+    if wire == OPENAI_VIDEO_WIRE_INPUT_VIDEO:
+        return {"type": "input_video", "video_url": data_uri}
     if wire == OPENAI_VIDEO_WIRE_IMAGE_URL:
         return {"type": "image_url", "image_url": {"url": data_uri}}
     return {"type": "video_url", "video_url": {"url": data_uri}}
+
+
+def _is_cjk_compact_tokenizer_model(model_name: str) -> bool:
+    low = str(model_name or "").strip().lower()
+    return bool(low and any(tok in low for tok in _CJK_COMPACT_TOKENIZER_MODELS))
+
+
+def _is_o200k_family_model(model_name: str) -> bool:
+    low = str(model_name or "").strip().lower()
+    if not low:
+        return False
+    if is_gemini_family_model(low):
+        return True
+    return any(tok in low for tok in _O200K_FAMILY_MODEL_TOKENS)
+
+
+def _estimate_cjk_compact_tokens(text: str) -> int:
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = len(text) - cjk
+    return max(1, int(cjk * 0.52 + other * 0.28))
+
+
+def _count_o200k_tokens(text: str) -> int:
+    """Offline deterministic o200k-family token estimator (zero network/disk I/O)."""
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    non_ascii_other = sum(
+        1 for ch in text if ord(ch) > 127 and not ("\u4e00" <= ch <= "\u9fff")
+    )
+    ascii_chars = len(text) - cjk - non_ascii_other
+    return max(1, int(cjk * 0.85 + non_ascii_other * 0.70 + ascii_chars * 0.25))
+
+
+def _response_lacks_visual_evidence(response_text: str) -> bool:
+    """Return True when a parsed JSON response omits visual_highlights or sets visual_observed=False.
+
+    Compatible with both main digest JSON (`visual_observed` / `visual_highlights`) and
+    `inspect_video_segment` JSON (`finding` / `evidence` / `moments`).
+    """
+    cleaned = str(response_text or "").strip()
+    if not cleaned:
+        return False
+    parsed_obj, _prose = _split_json_and_surrounding_prose(cleaned)
+    if parsed_obj is None:
+        return True
+    vis_obs = _safe_optional_bool(parsed_obj.get("visual_observed"))
+    if vis_obs is False:
+        return True
+    highlights = _as_clean_list(parsed_obj.get("visual_highlights"))
+    if highlights:
+        return False
+    # Segment inspection schema uses `finding` + `evidence` / `moments` instead of `visual_highlights`.
+    finding = str(parsed_obj.get("finding") or "").strip().lower()
+    if finding in ("found", "not_observed", "uncertain"):
+        evidence = str(parsed_obj.get("evidence") or "").strip()
+        moments = _parse_timeline(parsed_obj.get("moments"))
+        if evidence or moments:
+            return False
+    return True
+
+
+def _compute_silent_drop_margin(
+    *,
+    margin_tokens: int = DEFAULT_SILENT_VIDEO_DROP_MARGIN_TOKENS,
+    duration_s: float | None = None,
+) -> int:
+    """Compute duration-calibrated minimum video-token floor above text-only prompt tokens."""
+    base_margin = max(0, int(margin_tokens))
+    dur_margin = 0
+    if (
+        duration_s is not None
+        and not isinstance(duration_s, bool)
+        and float(duration_s) > 0.0
+    ):
+        # Conservative floor (~20 tok/s, >5x lower than real video VLMs) capped at 900 tokens.
+        dur_margin = min(900, max(0, int(float(duration_s) * 20.0)))
+    return max(base_margin, dur_margin)
+
+
+def estimate_text_prompt_tokens(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    model_name: str = "",
+) -> int:
+    """Estimate text-only prompt token floor calibrated by model tokenizer family.
+
+    - Known Chinese-heavy BPE models (Qwen / GLM / Doubao / Kimi / InternVL / DeepSeek)
+      use a calibrated compact CJK ratio so short real videos never false-positive.
+    - OpenAI / Gemini / Claude / generic models use a calibrated offline deterministic
+      o200k-family estimator (zero network/disk I/O) so dropped-video responses never
+      slip under an underestimated floor or block the asyncio event loop.
+    """
+    text = f"{system_prompt or ''}\n{user_prompt or ''}"
+    if _is_cjk_compact_tokenizer_model(model_name):
+        return _estimate_cjk_compact_tokens(text)
+    return _count_o200k_tokens(text)
+
+
+def is_silent_video_drop(
+    prompt_tokens: int | None,
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    margin_tokens: int = DEFAULT_SILENT_VIDEO_DROP_MARGIN_TOKENS,
+    model_name: str = "",
+    duration_s: float | None = None,
+    response_text: str = "",
+) -> bool:
+    """Return True when reported `prompt_tokens > 0` is too low to include video tokens.
+
+    Only triggers when the provider explicitly reports a positive `prompt_tokens` /
+    `input_tokens` count, preventing false positives when usage is omitted. Accounts for
+    tokenizer compression spread (Qwen/GLM/Doubao vs OpenAI/Gemini o200k_base), optional
+    video duration floor, and missing visual highlights in ambiguous custom-alias responses.
+    """
+    if (
+        prompt_tokens is None
+        or isinstance(prompt_tokens, bool)
+        or not isinstance(prompt_tokens, int)
+        or prompt_tokens <= 0
+    ):
+        return False
+    eff_margin = _compute_silent_drop_margin(
+        margin_tokens=margin_tokens, duration_s=duration_s
+    )
+
+    text = f"{system_prompt or ''}\n{user_prompt or ''}"
+    if _is_cjk_compact_tokenizer_model(model_name):
+        return prompt_tokens < (_estimate_cjk_compact_tokens(text) + eff_margin)
+    if _is_o200k_family_model(model_name) or not str(model_name or "").strip():
+        return prompt_tokens < (_count_o200k_tokens(text) + eff_margin)
+
+    # Unknown custom proxy alias (could wrap either Qwen/GLM or Gemini/OpenAI):
+    # - Strictly below compact CJK floor + margin -> unambiguous drop.
+    # - Strictly at/above o200k floor + margin -> definitely contains video tokens.
+    # - Inside the tokenizer-spread gray zone -> corroborate with duration (>=20s) or
+    #   absence of visual evidence so short Qwen clips behind custom aliases don't false-positive.
+    cjk_floor = _estimate_cjk_compact_tokens(text)
+    o200k_floor = _count_o200k_tokens(text)
+    if prompt_tokens < (cjk_floor + eff_margin):
+        return True
+    if prompt_tokens >= (o200k_floor + eff_margin):
+        return False
+    if (
+        duration_s is not None
+        and not isinstance(duration_s, bool)
+        and float(duration_s) >= 20.0
+    ):
+        long_cjk_floor = cjk_floor + min(1500, int(float(duration_s) * 50.0))
+        if prompt_tokens < long_cjk_floor:
+            return True
+    if response_text and _response_lacks_visual_evidence(response_text):
+        return True
+    return False
 
 
 def _extract_llm_response_text(resp: Any) -> tuple[str, int]:
@@ -1743,8 +2210,9 @@ def _build_user_prompt(
     fixed_rules = (
         "【任务说明】\n"
         f"{mode_rule}\n"
-        "请只输出严格 JSON（包含 summary, impression, timeline, audio_status, persona_affinity, "
-        "self_score, taste_reason, visual_highlights, spoken_points, mood_and_bgm, notable_comments, tags），"
+        "请只输出严格 JSON（包含 summary, impression, timeline, audio_status, visual_observed, "
+        "is_sponsored, sponsored_ratio, persona_affinity, self_score, taste_reason, "
+        "visual_highlights, spoken_points, mood_and_bgm, notable_comments, tags），"
         "不要在 JSON 外输出额外说明。"
     )
     clean_persona = _sanitize_persona_taste_profile(persona_taste_profile)
@@ -1925,72 +2393,9 @@ def _parse_taste_reason(raw: Any, *, max_chars: int = 120) -> str:
     return text[:limit].rstrip()
 
 
-_AFFINITY_EXACT_MAP: dict[str, str] = {
-    "love": "love",
-    "strongly_like": "love",
-    "like": "like",
-    "neutral": "neutral",
-    "dislike": "dislike",
-    "not_interested": "dislike",
-}
-_AFFINITY_DISLIKE_CN: tuple[str, ...] = (
-    "不喜欢",
-    "不感冒",
-    "无感",
-    "劝退",
-    "不合胃口",
-    "没兴趣",
-    "不感兴趣",
-    "讨厌",
-    "反感",
-)
-_AFFINITY_LOVE_CN: tuple[str, ...] = (
-    "超爱",
-    "超喜欢",
-    "很喜欢",
-    "非常喜欢",
-    "特别喜欢",
-    "最爱",
-)
-_AFFINITY_LIKE_CN: tuple[str, ...] = (
-    "喜欢",
-    "合胃口",
-    "不错",
-    "感兴趣",
-)
-_AFFINITY_NEUTRAL_CN: tuple[str, ...] = (
-    "一般",
-    "中立",
-    "还行",
-    "普通",
-)
-
-
 def _parse_persona_affinity(raw: Any) -> str:
-    """Normalize `persona_affinity` to `love|like|neutral|dislike` or empty string."""
-    if raw is None or isinstance(raw, (bool, int, float, Mapping, list, tuple, set)):
-        return ""
-    cleaned = " ".join(str(raw).split()).strip()
-    cleaned = cleaned.strip("\"'“”‘’[]【】()（）.。!！?？")
-    if not cleaned:
-        return ""
-    low = cleaned.lower().replace("-", "_").replace(" ", "_")
-    if low in _AFFINITY_EXACT_MAP:
-        return _AFFINITY_EXACT_MAP[low]
-    # Check negative phrases BEFORE positive substrings (e.g. "不喜欢" must NOT match "喜欢")
-    for token in _AFFINITY_DISLIKE_CN:
-        if token in cleaned:
-            return "dislike"
-    for token in _AFFINITY_LOVE_CN:
-        if token in cleaned:
-            return "love"
-    for token in _AFFINITY_LIKE_CN:
-        if token in cleaned:
-            return "like"
-    for token in _AFFINITY_NEUTRAL_CN:
-        if token in cleaned:
-            return "neutral"
-    return ""
+    """Normalize `persona_affinity` via SSOT `models.normalize_persona_affinity`."""
+    return normalize_persona_affinity(raw)
 
 
 async def _maybe_await_with_timeout(value: Any, *, timeout_s: float) -> Any:
@@ -2279,6 +2684,7 @@ async def calibrate_digest_with_decision_client(
     keyframe_paths: Sequence[str | Path] | None = None,
     timeout_s: float = 12.0,
     diag_out: dict[str, Any] | None = None,
+    allow_pure_ad_skip: bool = True,
 ) -> VideoDigest | None:
     """Single batched `taste_and_gate` decision call calibrating score, affinity, soft-ad & memory gate.
 
@@ -2449,9 +2855,29 @@ async def calibrate_digest_with_decision_client(
                 eff_reason = f"决策校准：{aff_cn}"
 
     if is_ad:
+        eff_ratio = max(
+            float(digest.sponsored_ratio or 0.0),
+            round(float(ad_prob), 4) if ad_prob is not None else 0.85,
+        )
+        if not allow_pure_ad_skip:
+            # Reactive / user-requested watch: NEVER turn a watched video into `is_pure_ad`
+            # or mark it uncacheable; attach neutral sponsorship metadata instead.
+            return replace(
+                digest,
+                is_pure_ad=False,
+                is_sponsored=True,
+                sponsored_ratio=eff_ratio,
+                persona_affinity=eff_affinity,  # type: ignore[arg-type]
+                self_score=eff_score,
+                taste_reason=eff_reason[:120],
+                should_share_qq=share_qq,
+                worth_companion_memory=worth_mem,
+            )
         return replace(
             digest,
             is_pure_ad=True,
+            is_sponsored=True,
+            sponsored_ratio=eff_ratio,
             cacheable=False,
             persona_affinity=eff_affinity,  # type: ignore[arg-type]
             self_score=eff_score,
@@ -2691,6 +3117,9 @@ def parse_digest_response(
     persona_affinity = ""
     self_score: float | None = None
     taste_reason = ""
+    visual_observed: bool | None = None
+    is_sponsored = False
+    sponsored_ratio: float | None = None
 
     if parsed_obj is not None:
         summary = str(parsed_obj.get("summary") or "").strip()
@@ -2702,6 +3131,14 @@ def parse_digest_response(
         persona_affinity = _parse_persona_affinity(parsed_obj.get("persona_affinity"))
         self_score = _parse_self_score(parsed_obj.get("self_score"))
         taste_reason = _parse_taste_reason(parsed_obj.get("taste_reason"))
+        visual_observed = _safe_optional_bool(parsed_obj.get("visual_observed"))
+        sponsored_ratio = _safe_optional_ratio(parsed_obj.get("sponsored_ratio"))
+        raw_sponsored = parsed_obj.get("is_sponsored")
+        parsed_sponsored = _safe_optional_bool(raw_sponsored)
+        if parsed_sponsored is not None:
+            is_sponsored = parsed_sponsored
+        elif sponsored_ratio is not None and sponsored_ratio >= 0.15:
+            is_sponsored = True
         visual = _as_clean_list(parsed_obj.get("visual_highlights"))
         spoken = _as_clean_list(parsed_obj.get("spoken_points"))
         mood = str(parsed_obj.get("mood_and_bgm") or "").strip()
@@ -2723,8 +3160,7 @@ def parse_digest_response(
     eff_confidence = confidence
     cacheable = True
 
-    # Defensive guard: if surrounding prose around JSON or raw text contains blind/refusal cues,
-    # downgrade to non-cacheable metadata_only so title guesses never pollute cache.
+    # Structured `visual_observed: false` or degraded prose refusal downgrades to non-cacheable metadata_only.
     expect_visual = mode_used not in (
         "metadata_only",
         "pure_ad_skipped",
@@ -2733,10 +3169,12 @@ def parse_digest_response(
         "audio_cover_fallback",
         "audio_cover_stt_fallback",
     )
-    if expect_visual and surrounding_prose:
-        if detect_vision_refusal(cleaned, expect_visual=True) is not None:
-            eff_confidence = "metadata_only"
-            cacheable = False
+    if expect_visual and visual_observed is False:
+        eff_confidence = "metadata_only"
+        cacheable = False
+    elif expect_visual and detect_vision_refusal(cleaned, expect_visual=True) is not None:
+        eff_confidence = "metadata_only"
+        cacheable = False
 
     if eff_confidence == "high" and not visual and media.media_type == "video":
         eff_confidence = "medium"
@@ -2774,6 +3212,9 @@ def parse_digest_response(
         up_mid=media.author.uid,
         cacheable=cacheable,
         is_pure_ad=False,
+        is_sponsored=is_sponsored,
+        sponsored_ratio=sponsored_ratio,
+        visual_observed=visual_observed,
         cover_url=media.cover_url,
     )
 
@@ -2818,6 +3259,9 @@ def _build_pure_ad_digest(
         up_mid=media.author.uid,
         cacheable=False,
         is_pure_ad=True,
+        is_sponsored=True,
+        should_share_qq=False,
+        worth_companion_memory=False,
     )
 
 
@@ -3065,6 +3509,8 @@ class VideoUnderstandingEngine:
         transient_failure_threshold: int = DEFAULT_TRANSIENT_FAILURE_THRESHOLD,
         max_inline_video_encoded_bytes: int = DEFAULT_INLINE_VIDEO_MAX_ENCODED_BYTES,
         openai_video_wire_cache_max_entries: int = DEFAULT_OPENAI_VIDEO_WIRE_CACHE_MAX_ENTRIES,
+        openai_video_wire_cache_ttl_s: float = DEFAULT_OPENAI_VIDEO_WIRE_CACHE_TTL_S,
+        gemini_files_api_unsupported_ttl_s: float = DEFAULT_GEMINI_FILES_API_UNSUPPORTED_TTL_S,
         media_cache: LocalMediaCache | None = None,
     ) -> None:
         self.context = context
@@ -3091,53 +3537,105 @@ class VideoUnderstandingEngine:
         self._openai_video_wire_cache_max_entries = max(
             1, int(openai_video_wire_cache_max_entries)
         )
+        self._openai_video_wire_cache_ttl_s = max(0.0, float(openai_video_wire_cache_ttl_s))
+        self._gemini_files_api_unsupported_ttl_s = max(
+            0.0, float(gemini_files_api_unsupported_ttl_s)
+        )
         self._dead_providers: dict[str, float] = {}
         self.decision_client: Any = decision_client
         self._video_unsupported_providers: dict[str, float] = {}
+        self._gemini_files_api_unsupported: dict[str, float] = {}
         self._transient_cooldown_providers: dict[str, float] = {}
         self._transient_failure_counts: dict[str, int] = {}
         self._openai_video_wire_cache: OrderedDict[
-            tuple[str, str], OpenAIVideoWireFormat
+            tuple[str, ...], OpenAIVideoWireFormat
         ] = OrderedDict()
+        self._openai_video_wire_cache_exp: dict[tuple[str, ...], float] = {}
 
     @staticmethod
     def _openai_video_wire_cache_key(
-        provider_id: str, model_name: str
-    ) -> tuple[str, str] | None:
-        pid = str(provider_id or "").strip()
+        provider_id: str,
+        model_name: str,
+        *,
+        endpoint: str = "",
+        protocol: str = "chat",
+    ) -> tuple[str, ...] | None:
+        pid = str(provider_id or "").strip().lower()
+        ep = str(endpoint or "").strip().lower()
         model = str(model_name or "").strip().lower()
-        if not pid and not model:
+        scope = ep or pid
+        if not scope and not model:
             return None
-        return (pid, model)
+        proto = str(protocol or "chat").strip().lower() or "chat"
+        # Always isolate by both provider_id and endpoint so two providers sharing the
+        # same gateway/model name never share negotiated wire state.
+        base = (pid, ep, model) if (pid or ep) else (scope, model)
+        if proto != "chat":
+            return (*base, proto)
+        return base
 
     def _get_cached_openai_video_wire(
-        self, provider_id: str, model_name: str
+        self,
+        provider_id: str,
+        model_name: str,
+        *,
+        endpoint: str = "",
+        protocol: str = "chat",
     ) -> OpenAIVideoWireFormat | None:
-        key = self._openai_video_wire_cache_key(provider_id, model_name)
+        key = self._openai_video_wire_cache_key(
+            provider_id, model_name, endpoint=endpoint, protocol=protocol
+        )
         if key is None:
             return None
         wire = self._openai_video_wire_cache.get(key)
-        if wire is not None:
-            self._openai_video_wire_cache.move_to_end(key)
+        if wire is None:
+            return None
+        exp = self._openai_video_wire_cache_exp.get(key)
+        if exp is not None and self._clock() >= exp:
+            self._openai_video_wire_cache.pop(key, None)
+            self._openai_video_wire_cache_exp.pop(key, None)
+            return None
+        self._openai_video_wire_cache.move_to_end(key)
         return wire
 
     def _set_cached_openai_video_wire(
-        self, provider_id: str, model_name: str, wire: OpenAIVideoWireFormat
+        self,
+        provider_id: str,
+        model_name: str,
+        wire: OpenAIVideoWireFormat,
+        *,
+        endpoint: str = "",
+        protocol: str = "chat",
     ) -> None:
-        key = self._openai_video_wire_cache_key(provider_id, model_name)
+        key = self._openai_video_wire_cache_key(
+            provider_id, model_name, endpoint=endpoint, protocol=protocol
+        )
         if key is None:
             return
         self._openai_video_wire_cache[key] = wire
         self._openai_video_wire_cache.move_to_end(key)
+        if self._openai_video_wire_cache_ttl_s > 0:
+            self._openai_video_wire_cache_exp[key] = (
+                self._clock() + self._openai_video_wire_cache_ttl_s
+            )
         while len(self._openai_video_wire_cache) > self._openai_video_wire_cache_max_entries:
-            self._openai_video_wire_cache.popitem(last=False)
+            evicted_key, _ = self._openai_video_wire_cache.popitem(last=False)
+            self._openai_video_wire_cache_exp.pop(evicted_key, None)
 
     def _clear_cached_openai_video_wire(
-        self, provider_id: str, model_name: str
+        self,
+        provider_id: str,
+        model_name: str,
+        *,
+        endpoint: str = "",
+        protocol: str = "chat",
     ) -> None:
-        key = self._openai_video_wire_cache_key(provider_id, model_name)
+        key = self._openai_video_wire_cache_key(
+            provider_id, model_name, endpoint=endpoint, protocol=protocol
+        )
         if key is not None:
             self._openai_video_wire_cache.pop(key, None)
+            self._openai_video_wire_cache_exp.pop(key, None)
 
     def _is_provider_marked_dead(self, provider_id: str) -> bool:
         if not provider_id:
@@ -3171,6 +3669,61 @@ class VideoUnderstandingEngine:
                 self._clock() + self._video_unsupported_ttl_s
             )
 
+    @staticmethod
+    def _gemini_files_api_cache_key(provider: Any) -> str:
+        endpoint = _get_provider_endpoint(provider)
+        pid = _get_provider_id(provider)
+        return str(endpoint or pid or "").strip().lower()
+
+    @staticmethod
+    def _is_gemini_files_api_unsupported_error(exc: BaseException) -> bool:
+        chain: list[BaseException] = [exc]
+        cause = getattr(exc, "__cause__", None)
+        if isinstance(cause, BaseException) and cause is not exc:
+            chain.append(cause)
+        for err in chain:
+            if isinstance(err, AttributeError):
+                return True
+            status = _extract_error_status_code_any(err)
+            if status in (404, 405, 501):
+                return True
+            text = str(err or "").lower()
+            if any(
+                tok in text
+                for tok in (
+                    "not implemented",
+                    "does not implement",
+                    "method not allowed",
+                    "does not support files",
+                    "files api not supported",
+                    "unknown endpoint",
+                    "only supported in the gemini developer",
+                    "upload url was not returned",
+                    "x-goog-upload-url",
+                )
+            ):
+                return True
+        return False
+
+    def _is_gemini_files_api_unsupported(self, provider: Any) -> bool:
+        key = self._gemini_files_api_cache_key(provider)
+        if not key:
+            return False
+        exp = self._gemini_files_api_unsupported.get(key)
+        if exp is None:
+            return False
+        if self._clock() >= exp:
+            self._gemini_files_api_unsupported.pop(key, None)
+            return False
+        return True
+
+    def _mark_gemini_files_api_unsupported(self, provider: Any) -> None:
+        key = self._gemini_files_api_cache_key(provider)
+        if key and self._gemini_files_api_unsupported_ttl_s > 0:
+            self._gemini_files_api_unsupported[key] = (
+                self._clock() + self._gemini_files_api_unsupported_ttl_s
+            )
+
     def _is_provider_in_cooldown(self, provider_id: str) -> bool:
         if not provider_id:
             return False
@@ -3201,7 +3754,26 @@ class VideoUnderstandingEngine:
         self._transient_failure_counts.pop(provider_id, None)
         self._transient_cooldown_providers.pop(provider_id, None)
 
+    def update_config(self, new_config: WatchConfig) -> None:
+        """Hot-update config and invalidate wire/video negative caches when wire config changes."""
+        old_wire = str(getattr(self.config, "video_wire_format", "auto") or "auto").strip().lower()
+        new_wire = str(getattr(new_config, "video_wire_format", "auto") or "auto").strip().lower()
+        self.config = new_config
+        if old_wire != new_wire:
+            self._video_unsupported_providers.clear()
+            self._openai_video_wire_cache.clear()
+            self._openai_video_wire_cache_exp.clear()
+
     def _handle_tier1_provider_error(self, provider_id: str, exc: BaseException) -> None:
+        if isinstance(exc, _OpenAIVideoSilentDropError):
+            if exc.confirmed_all_wires and not exc.is_pinned:
+                self._mark_provider_video_unsupported(provider_id)
+            elif exc.transient_cause is not None:
+                if is_transient_connection_error(exc.transient_cause):
+                    self._record_provider_transient_failure(provider_id, immediate=True)
+                elif is_transient_provider_error(exc.transient_cause):
+                    self._record_provider_transient_failure(provider_id, immediate=False)
+            return
         if is_model_not_found_error(exc):
             self._mark_provider_dead(provider_id)
         elif is_unsupported_video_error(exc):
@@ -3440,6 +4012,127 @@ class VideoUnderstandingEngine:
     # Provider Dispatch Helpers
     # ------------------------------------------------------------------
 
+    async def _upload_gemini_video_file(
+        self,
+        provider: Any,
+        *,
+        video_path: Path | None,
+        mp4_bytes: bytes,
+        timeout_s: float,
+    ) -> tuple[Any, Any | None]:
+        """Upload video via Gemini Files API (`client.files.upload`) to avoid Base64 33% bloat.
+
+        Returns `(uploaded_file, files_api)`. Supports both async and sync SDK methods and
+        polls briefly when the uploaded file enters `PROCESSING` state.
+        """
+        client = getattr(provider, "client", None)
+        files_api = getattr(client, "files", None)
+        if files_api is None:
+            aio = getattr(client, "aio", None)
+            files_api = getattr(aio, "files", None)
+        upload_fn = getattr(files_api, "upload", None)
+        if not callable(upload_fn):
+            raise AttributeError("Gemini provider does not expose files.upload")
+
+        started = self._clock()
+        eff_timeout = float(timeout_s)
+        if eff_timeout <= 0.05:
+            raise asyncio.TimeoutError("Gemini Files API upload timeout budget exhausted")
+        deadline = started + max(0.05, eff_timeout)
+        _validate_provider_endpoint_url(provider)
+
+        async def _invoke_files_op(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            rem = deadline - self._clock()
+            if rem <= 0.05:
+                raise asyncio.TimeoutError("Gemini Files API operation timeout budget exhausted")
+            if inspect.iscoroutinefunction(fn):
+                return await asyncio.wait_for(fn(*args, **kwargs), timeout=rem)
+            res = await asyncio.wait_for(
+                asyncio.to_thread(fn, *args, **kwargs), timeout=rem
+            )
+            if inspect.isawaitable(res):
+                rem2 = max(0.05, deadline - self._clock())
+                return await asyncio.wait_for(res, timeout=rem2)
+            return res
+
+        upload_target: Any
+        if video_path is not None and video_path.is_file():
+            upload_target = str(video_path)
+        else:
+            import io
+
+            buf = io.BytesIO(mp4_bytes)
+            buf.name = "video.mp4"  # type: ignore[attr-defined]
+            upload_target = buf
+
+        try:
+            uploaded = await _invoke_files_op(
+                upload_fn, file=upload_target, config={"mime_type": "video/mp4"}
+            )
+        except TypeError:
+            try:
+                uploaded = await _invoke_files_op(
+                    upload_fn, file=upload_target, mime_type="video/mp4"
+                )
+            except TypeError:
+                uploaded = await _invoke_files_op(upload_fn, file=upload_target)
+
+        get_fn = getattr(files_api, "get", None)
+        file_name = str(getattr(uploaded, "name", "") or "").strip()
+        if callable(get_fn) and file_name:
+            try:
+                while True:
+                    state_raw = getattr(uploaded, "state", None)
+                    state_name = str(
+                        getattr(state_raw, "name", None)
+                        or getattr(state_raw, "value", None)
+                        or state_raw
+                        or ""
+                    ).upper()
+                    if state_name in ("FAILED", "ERROR"):
+                        raise RuntimeError(f"Gemini Files API processing failed ({state_name})")
+                    if state_name != "PROCESSING":
+                        break
+                    if self._clock() >= deadline - 0.5:
+                        raise asyncio.TimeoutError("Gemini Files API processing timed out")
+                    await asyncio.sleep(min(0.5, max(0.05, deadline - self._clock())))
+                    uploaded = await _invoke_files_op(get_fn, name=file_name)
+            except BaseException:
+                try:
+                    await self._delete_gemini_file_safe(files_api, file_name)
+                except Exception as cleanup_exc:
+                    logger.debug(
+                        "Gemini Files API poll cleanup failed for %s: %s",
+                        file_name,
+                        format_exc_brief(cleanup_exc),
+                    )
+                raise
+
+        return uploaded, files_api
+
+    async def _delete_gemini_file_safe(self, files_api: Any, file_name: str) -> None:
+        """Best-effort cleanup of an uploaded Gemini Files API resource."""
+        if files_api is None or not file_name:
+            return
+        delete_fn = getattr(files_api, "delete", None)
+        if not callable(delete_fn):
+            return
+        try:
+            if inspect.iscoroutinefunction(delete_fn):
+                await asyncio.wait_for(delete_fn(name=file_name), timeout=5.0)
+            else:
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(delete_fn, name=file_name), timeout=5.0
+                )
+                if inspect.isawaitable(res):
+                    await asyncio.wait_for(res, timeout=5.0)
+        except Exception as exc:
+            logger.debug(
+                "Gemini Files API cleanup skipped for %s: %s",
+                file_name,
+                format_exc_brief(exc),
+            )
+
     async def _call_gemini_native_video(
         self,
         provider: Any,
@@ -3453,6 +4146,10 @@ class VideoUnderstandingEngine:
         platform: str = "",
         media_key: str = "",
         usage_meta: dict[str, Any] | None = None,
+        video_path: Path | None = None,
+        use_files_api_above_bytes: int = GEMINI_FILES_API_THRESHOLD_BYTES,
+        allow_files_api: bool = True,
+        inline_encoded_cap_bytes: int | None = None,
     ) -> tuple[str, int]:
         from google.genai import types  # type: ignore[import-not-found]
 
@@ -3521,49 +4218,163 @@ class VideoUnderstandingEngine:
             except Exception:
                 pass
 
-        contents = [
-            types.UserContent(
-                parts=[
-                    types.Part.from_text(text=prompt),
-                    types.Part.from_bytes(data=mp4_bytes, mime_type="video/mp4"),
-                ]
-            )
-        ]
-
         eff_timeout = (
             float(timeout_override_s)
             if timeout_override_s is not None
             else float(self.config.llm_timeout_s)
         )
+        if eff_timeout <= 0.05:
+            raise asyncio.TimeoutError("Gemini native video timeout budget exhausted before request")
+        _validate_provider_endpoint_url(provider)
+        started_clock = self._clock()
+        raw_size = len(mp4_bytes)
+        if raw_size <= 0 and video_path is not None and video_path.is_file():
+            try:
+                raw_size = video_path.stat().st_size
+            except OSError:
+                raw_size = 0
+
+        uploaded_file: Any = None
+        files_api: Any = None
+        used_files_api = False
+        files_api_exc: Exception | None = None
+        encoded_size = estimate_base64_encoded_bytes(raw_size)
+        base_inline_cap = min(
+            self._max_inline_video_encoded_bytes,
+            GEMINI_INLINE_SAFE_ENCODED_CAP_BYTES,
+        )
+        eff_inline_cap = (
+            min(base_inline_cap, max(1, int(inline_encoded_cap_bytes)))
+            if inline_encoded_cap_bytes is not None
+            else base_inline_cap
+        )
+        files_api_supported = (
+            allow_files_api
+            and gemini_provider_supports_files_api(provider)
+            and not self._is_gemini_files_api_unsupported(provider)
+        )
+        wants_files_api = (
+            files_api_supported
+            and raw_size > 0
+            and raw_size <= GEMINI_FILES_API_MAX_BYTES
+            and (
+                raw_size >= max(1, int(use_files_api_above_bytes))
+                or encoded_size > eff_inline_cap
+                or not mp4_bytes
+            )
+        )
+        if wants_files_api:
+            try:
+                upload_budget = max(0.1, min(eff_timeout * 0.45, 90.0))
+                if eff_timeout > 0.0:
+                    upload_budget = min(upload_budget, eff_timeout * 0.5)
+                uploaded_file, files_api = await self._upload_gemini_video_file(
+                    provider,
+                    video_path=video_path,
+                    mp4_bytes=mp4_bytes,
+                    timeout_s=upload_budget,
+                )
+                used_files_api = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                files_api_exc = exc
+                if self._is_gemini_files_api_unsupported_error(exc):
+                    self._mark_gemini_files_api_unsupported(provider)
+                logger.info(
+                    "Gemini Files API upload skipped on %s (%s); checking inline Part.from_bytes guard.",
+                    pid or model or "unknown",
+                    format_exc_brief(exc),
+                )
+                uploaded_file = None
+                files_api = None
+                used_files_api = False
+
         call_meta = dict(usage_meta or {})
         call_meta.setdefault("mode", "native_video_gemini")
-        call_meta.setdefault("video_bytes", len(mp4_bytes))
+        call_meta.setdefault("video_bytes", raw_size)
+        if used_files_api:
+            call_meta["transport"] = "gemini_files_api"
+
         t0 = time.perf_counter()
         try:
-            result = await asyncio.wait_for(
-                provider.client.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=config,
-                ),
-                timeout=eff_timeout,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            await record_llm_call(
-                scene=usage_scene,
-                call_kind="llm",
-                provider_id=pid,
-                model_name=model,
-                latency_ms=int((time.perf_counter() - t0) * 1000),
-                status="error",
-                error_type=type(exc).__name__,
-                platform=platform,
-                media_key=media_key,
-                meta=call_meta,
-            )
-            raise
+            if used_files_api and uploaded_file is not None:
+                file_uri = str(getattr(uploaded_file, "uri", "") or "").strip()
+                from_uri = getattr(types.Part, "from_uri", None)
+                if file_uri and callable(from_uri):
+                    video_part: Any = from_uri(file_uri=file_uri, mime_type="video/mp4")
+                    contents: Any = [
+                        types.UserContent(
+                            parts=[types.Part.from_text(text=prompt), video_part]
+                        )
+                    ]
+                else:
+                    contents = [prompt, uploaded_file]
+            else:
+                if encoded_size > eff_inline_cap:
+                    raise _GeminiFilesApiInlineFallbackNeeded(
+                        f"Gemini inline video payload too large ({encoded_size / (1024 * 1024):.1f} MiB > "
+                        f"{eff_inline_cap / (1024 * 1024):.1f} MiB cap) "
+                        "and Files API upload is unavailable"
+                    ) from files_api_exc
+                if not mp4_bytes and video_path is not None and video_path.is_file():
+                    mp4_bytes = await asyncio.to_thread(video_path.read_bytes)
+                contents = [
+                    types.UserContent(
+                        parts=[
+                            types.Part.from_text(text=prompt),
+                            types.Part.from_bytes(data=mp4_bytes, mime_type="video/mp4"),
+                        ]
+                    )
+                ]
+
+            if used_files_api or files_api_exc is not None:
+                rem_after_upload = eff_timeout - max(0.0, self._clock() - started_clock)
+                if rem_after_upload <= 0.05:
+                    raise asyncio.TimeoutError(
+                        "Gemini native video timeout budget exhausted after Files API upload step"
+                    ) from files_api_exc
+                remaining_timeout = min(eff_timeout, max(0.1, rem_after_upload))
+            else:
+                remaining_timeout = eff_timeout
+            t0 = time.perf_counter()
+            try:
+                result = await asyncio.wait_for(
+                    provider.client.models.generate_content(
+                        model=model,
+                        contents=contents,
+                        config=config,
+                    ),
+                    timeout=remaining_timeout,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await record_llm_call(
+                    scene=usage_scene,
+                    call_kind="llm",
+                    provider_id=pid,
+                    model_name=model,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    status="error",
+                    error_type=type(exc).__name__,
+                    platform=platform,
+                    media_key=media_key,
+                    meta=call_meta,
+                )
+                raise
+        finally:
+            if used_files_api and uploaded_file is not None:
+                fname = str(getattr(uploaded_file, "name", "") or "").strip()
+                if fname:
+                    try:
+                        await self._delete_gemini_file_safe(files_api, fname)
+                    except Exception as cleanup_exc:
+                        logger.debug(
+                            "Gemini Files API final cleanup failed for %s: %s",
+                            fname,
+                            format_exc_brief(cleanup_exc),
+                        )
         latency_ms = int((time.perf_counter() - t0) * 1000)
         text, finish_reason, tokens = _extract_gemini_result_text(result)
         if not text:
@@ -3610,6 +4421,7 @@ class VideoUnderstandingEngine:
         platform: str = "",
         media_key: str = "",
         usage_meta: dict[str, Any] | None = None,
+        duration_s: float | None = None,
     ) -> tuple[str, int]:
         pid = _get_provider_id(provider)
         model = _get_provider_model(provider)
@@ -3639,53 +4451,155 @@ class VideoUnderstandingEngine:
             if timeout_override_s is not None
             else float(self.config.llm_timeout_s)
         )
+        if eff_timeout <= 0.05:
+            raise asyncio.TimeoutError("OpenAI-compat video timeout budget exhausted before request")
+        _validate_provider_endpoint_url(provider)
+        protocol = "responses" if _provider_prefers_responses_api(provider) else "chat"
+        endpoint = _get_provider_endpoint(provider)
         base_meta = dict(usage_meta or {})
         base_meta.setdefault("mode", "native_video_openai")
         base_meta.setdefault("video_bytes", len(mp4_bytes))
+        if protocol != "chat":
+            base_meta["protocol"] = protocol
 
-        cached_wire = self._get_cached_openai_video_wire(pid, model)
-        primary_wire = (
-            cached_wire
-            if cached_wire is not None
-            else resolve_default_openai_video_wire(
-                provider, model_name=model, provider_id=pid
+        explicit_wire = _resolve_video_wire_override(provider, self.config)
+        cached_wire = (
+            None
+            if explicit_wire is not None
+            else self._get_cached_openai_video_wire(
+                pid, model, endpoint=endpoint, protocol=protocol
             )
         )
-        alt_wire = _alternate_openai_video_wire(primary_wire)
+        primary_wire: OpenAIVideoWireFormat = (
+            explicit_wire
+            if explicit_wire is not None
+            else (
+                cached_wire
+                if cached_wire is not None
+                else resolve_default_openai_video_wire(
+                    provider, model_name=model, provider_id=pid, protocol=protocol
+                )
+            )
+        )
         started_clock = self._clock()
+
+        def _extract_responses_text_and_usage(resp: Any) -> tuple[str, int, int | None]:
+            text_out = str(getattr(resp, "output_text", "") or "").strip()
+            if not text_out:
+                chunks: list[str] = []
+                for item in getattr(resp, "output", None) or ():
+                    item_type = str(
+                        (
+                            item.get("type")
+                            if isinstance(item, Mapping)
+                            else getattr(item, "type", "")
+                        )
+                        or ""
+                    ).strip().lower()
+                    if item_type and item_type != "message":
+                        continue
+                    content_parts = (
+                        item.get("content")
+                        if isinstance(item, Mapping)
+                        else getattr(item, "content", None)
+                    ) or ()
+                    for part in content_parts:
+                        part_type = str(
+                            (
+                                part.get("type")
+                                if isinstance(part, Mapping)
+                                else getattr(part, "type", "")
+                            )
+                            or ""
+                        ).strip().lower()
+                        if part_type not in ("output_text", "text", ""):
+                            continue
+                        part_txt = (
+                            part.get("text")
+                            if isinstance(part, Mapping)
+                            else getattr(part, "text", None)
+                        )
+                        if isinstance(part_txt, str) and part_txt:
+                            chunks.append(part_txt)
+                text_out = "".join(chunks).strip()
+            usage = getattr(resp, "usage", None)
+            total_tok = 0
+            prompt_tok: int | None = None
+            if usage is not None:
+                raw_pt = getattr(usage, "input_tokens", None)
+                if raw_pt is None:
+                    raw_pt = getattr(usage, "prompt_tokens", None)
+                if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt > 0:
+                    prompt_tok = raw_pt
+                raw_tot = getattr(usage, "total_tokens", None)
+                if isinstance(raw_tot, int) and not isinstance(raw_tot, bool) and raw_tot > 0:
+                    total_tok = raw_tot
+                elif prompt_tok is not None:
+                    out_tok = getattr(usage, "output_tokens", 0) or 0
+                    total_tok = prompt_tok + (out_tok if isinstance(out_tok, int) else 0)
+            return text_out, total_tok, prompt_tok
 
         async def _send_with_wire(
             wire: OpenAIVideoWireFormat,
             attempt_timeout_s: float,
             *,
             fallback_from: OpenAIVideoWireFormat | None = None,
-        ) -> tuple[str, int]:
-            messages = [
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        _build_openai_video_media_part(wire, data_uri),
-                    ],
-                },
-            ]
+            fallback_reason: str = "",
+        ) -> tuple[str, int, int | None]:
             call_meta = dict(base_meta)
             call_meta["wire_format"] = wire
             if fallback_from is not None:
                 call_meta["wire_fallback_from"] = fallback_from
+            if fallback_reason:
+                call_meta["wire_fallback_reason"] = fallback_reason
             t0 = time.perf_counter()
             try:
-                resp = await asyncio.wait_for(
-                    provider.client.chat.completions.create(
-                        model=model,
-                        messages=messages,
-                        max_tokens=eff_max_tokens,
-                        temperature=0.4,
-                        stream=False,
-                    ),
-                    timeout=attempt_timeout_s,
-                )
+                if protocol == "responses":
+                    input_payload = [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": prompt},
+                                _build_openai_video_media_part(
+                                    wire, data_uri, protocol="responses"
+                                ),
+                            ],
+                        }
+                    ]
+                    resp = await asyncio.wait_for(
+                        provider.client.responses.create(
+                            model=model,
+                            instructions=system_prompt,
+                            input=input_payload,
+                            max_output_tokens=eff_max_tokens,
+                            temperature=0.4,
+                            stream=False,
+                        ),
+                        timeout=attempt_timeout_s,
+                    )
+                else:
+                    messages = [
+                        {"role": "system", "content": system_prompt},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                _build_openai_video_media_part(
+                                    wire, data_uri, protocol="chat"
+                                ),
+                            ],
+                        },
+                    ]
+                    resp = await asyncio.wait_for(
+                        provider.client.chat.completions.create(
+                            model=model,
+                            messages=messages,
+                            max_tokens=eff_max_tokens,
+                            temperature=0.4,
+                            stream=False,
+                        ),
+                        timeout=attempt_timeout_s,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -3703,26 +4617,63 @@ class VideoUnderstandingEngine:
                 )
                 raise
             latency_ms = int((time.perf_counter() - t0) * 1000)
-            choices = getattr(resp, "choices", None) or ()
-            if not choices:
-                await record_llm_call(
-                    scene=usage_scene,
-                    call_kind="llm",
-                    provider_id=pid,
-                    model_name=model,
-                    response=resp,
-                    latency_ms=latency_ms,
-                    status="error",
-                    error_type="EmptyChoices",
-                    platform=platform,
-                    media_key=media_key,
-                    meta=call_meta,
+
+            if protocol == "responses":
+                text, tokens, prompt_tokens = _extract_responses_text_and_usage(resp)
+            else:
+                choices = getattr(resp, "choices", None) or ()
+                if not choices:
+                    await record_llm_call(
+                        scene=usage_scene,
+                        call_kind="llm",
+                        provider_id=pid,
+                        model_name=model,
+                        response=resp,
+                        latency_ms=latency_ms,
+                        status="error",
+                        error_type="EmptyChoices",
+                        platform=platform,
+                        media_key=media_key,
+                        meta=call_meta,
+                    )
+                    raise ValueError("OpenAI-compat video relay returned 0 choices")
+                msg = getattr(choices[0], "message", None)
+                raw_content = getattr(msg, "content", None)
+                if isinstance(raw_content, (list, tuple)):
+                    visible_parts: list[str] = []
+                    for block in raw_content:
+                        if isinstance(block, str):
+                            visible_parts.append(block)
+                            continue
+                        b_type = str(
+                            (
+                                block.get("type")
+                                if isinstance(block, Mapping)
+                                else getattr(block, "type", "")
+                            )
+                            or ""
+                        ).strip().lower()
+                        if b_type not in ("text", "output_text", ""):
+                            continue
+                        b_txt = (
+                            block.get("text")
+                            if isinstance(block, Mapping)
+                            else getattr(block, "text", None)
+                        )
+                        if isinstance(b_txt, str) and b_txt:
+                            visible_parts.append(b_txt)
+                    text = "".join(visible_parts).strip()
+                else:
+                    text = str(raw_content or "").strip()
+                usage = getattr(resp, "usage", None)
+                tokens = int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
+                raw_pt = getattr(usage, "prompt_tokens", None) if usage else None
+                prompt_tokens = (
+                    raw_pt
+                    if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt > 0
+                    else None
                 )
-                raise ValueError("OpenAI-compat video relay returned 0 choices")
-            msg = getattr(choices[0], "message", None)
-            text = str(getattr(msg, "content", "") or "").strip()
-            usage = getattr(resp, "usage", None)
-            tokens = int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
+
             if not text:
                 await record_llm_call(
                     scene=usage_scene,
@@ -3750,53 +4701,187 @@ class VideoUnderstandingEngine:
                 media_key=media_key,
                 meta=call_meta,
             )
-            return text, tokens
+            return text, tokens, prompt_tokens
 
-        try:
-            text, tokens = await _send_with_wire(primary_wire, eff_timeout)
-        except asyncio.CancelledError:
-            raise
-        except Exception as primary_exc:
-            if not is_openai_video_wire_error(primary_exc):
-                raise
-            elapsed = max(0.0, self._clock() - started_clock)
-            remaining_timeout = eff_timeout - elapsed
-            if remaining_timeout <= 0.05:
-                logger.info(
-                    "OpenAI-compat video wire %s rejected on %s (%s), no timeout budget left (%.2fs/%.2fs).",
-                    primary_wire,
-                    pid or model or "unknown",
-                    type(primary_exc).__name__,
-                    elapsed,
-                    eff_timeout,
-                )
-                raise
-            logger.info(
-                "OpenAI-compat video wire %s rejected on %s (%s); retrying once with %s (remaining %.1fs).",
-                primary_wire,
-                pid or model or "unknown",
-                type(primary_exc).__name__,
-                alt_wire,
-                remaining_timeout,
+        # Unified 3-wire finite state machine: handles both wire-schema errors and HTTP 200
+        # silent video-drop retries across all candidate wires (each tried at most once),
+        # and NEVER returns confirmed silent-drop hallucinations as high-confidence cacheable output.
+        tried_wires: set[OpenAIVideoWireFormat] = set()
+        pending_wires: list[OpenAIVideoWireFormat] = [primary_wire]
+        last_wire_exc: Exception | None = None
+        last_transient_exc: Exception | None = None
+        had_transient_or_budget_abort = False
+        silent_drop_attempts: list[tuple[OpenAIVideoWireFormat, int | None]] = []
+        min_silent_prompt_tokens: int | None = None
+        prev_wire: OpenAIVideoWireFormat | None = None
+        fallback_reason = ""
+        eff_jump_margin = _compute_silent_drop_margin(duration_s=duration_s)
+
+        def _enqueue_fallback_wires(
+            failed_wire: OpenAIVideoWireFormat, *, err_text: str = ""
+        ) -> None:
+            if explicit_wire is not None:
+                return
+            cands = _fallback_openai_video_wires(
+                failed_wire,
+                protocol=protocol,
+                endpoint=endpoint,
+                model_name=model,
+                err_text=err_text,
             )
+            # If error explicitly hints `input_video` and it hasn't been tried yet, prioritize it.
+            if (
+                "input_video" in str(err_text or "").lower()
+                and OPENAI_VIDEO_WIRE_INPUT_VIDEO not in tried_wires
+                and OPENAI_VIDEO_WIRE_INPUT_VIDEO in cands
+            ):
+                if OPENAI_VIDEO_WIRE_INPUT_VIDEO in pending_wires:
+                    pending_wires.remove(OPENAI_VIDEO_WIRE_INPUT_VIDEO)
+                pending_wires.insert(0, OPENAI_VIDEO_WIRE_INPUT_VIDEO)
+            for cand in cands:
+                if cand not in tried_wires and cand not in pending_wires:
+                    pending_wires.append(cand)
+
+        while pending_wires:
+            wire = pending_wires.pop(0)
+            if wire in tried_wires:
+                continue
+            attempt_idx = len(tried_wires)
+            tried_wires.add(wire)
+
+            if attempt_idx == 0:
+                attempt_timeout = eff_timeout
+            else:
+                elapsed = max(0.0, self._clock() - started_clock)
+                attempt_timeout = eff_timeout - elapsed
+                if attempt_timeout <= 0.05:
+                    had_transient_or_budget_abort = True
+                    logger.info(
+                        "OpenAI-compat video wire fallback stopped on %s before trying %s "
+                        "(no timeout budget left: %.2fs/%.2fs).",
+                        pid or model or "unknown",
+                        wire,
+                        elapsed,
+                        eff_timeout,
+                    )
+                    break
+                logger.info(
+                    "OpenAI-compat video retrying on %s with wire=%s (from=%s, reason=%s, remaining %.1fs).",
+                    pid or model or "unknown",
+                    wire,
+                    prev_wire or primary_wire,
+                    fallback_reason or "fallback",
+                    attempt_timeout,
+                )
+
             try:
-                text, tokens = await _send_with_wire(
-                    alt_wire,
-                    remaining_timeout,
-                    fallback_from=primary_wire,
+                text, tokens, prompt_tokens = await _send_with_wire(
+                    wire,
+                    attempt_timeout,
+                    fallback_from=prev_wire,
+                    fallback_reason=fallback_reason,
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                self._clear_cached_openai_video_wire(pid, model)
+            except Exception as exc:
+                if explicit_wire is not None:
+                    raise
+                if is_openai_video_wire_error(exc):
+                    last_wire_exc = exc
+                    prev_wire = wire
+                    fallback_reason = "wire_error"
+                    _enqueue_fallback_wires(wire, err_text=str(exc))
+                    continue
+                if attempt_idx > 0 or silent_drop_attempts:
+                    self._clear_cached_openai_video_wire(
+                        pid, model, endpoint=endpoint, protocol=protocol
+                    )
+                if silent_drop_attempts:
+                    had_transient_or_budget_abort = True
+                    last_transient_exc = exc
+                    logger.info(
+                        "Silent-drop retry with %s failed on %s (%s); refusing to return suspected hallucination.",
+                        wire,
+                        pid or model or "unknown",
+                        format_exc_brief(exc),
+                    )
+                    break
                 raise
-            if detect_vision_refusal(text, expect_visual=True) is None:
-                self._set_cached_openai_video_wire(pid, model, alt_wire)
-            return text, tokens
 
-        if detect_vision_refusal(text, expect_visual=True) is None:
-            self._set_cached_openai_video_wire(pid, model, primary_wire)
-        return text, tokens
+            silent = is_silent_video_drop(
+                prompt_tokens,
+                system_prompt=system_prompt,
+                user_prompt=prompt,
+                model_name=model,
+                duration_s=duration_s,
+                response_text=text,
+            )
+            significantly_higher_than_drop = (
+                min_silent_prompt_tokens is not None
+                and prompt_tokens is not None
+                and prompt_tokens >= min_silent_prompt_tokens + eff_jump_margin
+                and not _response_lacks_visual_evidence(text)
+            )
+            if not silent or significantly_higher_than_drop:
+                if explicit_wire is None and detect_vision_refusal(text, expect_visual=True) is None:
+                    self._set_cached_openai_video_wire(
+                        pid, model, wire, endpoint=endpoint, protocol=protocol
+                    )
+                return text, tokens
+
+            # Confirmed/suspected silent video drop on this wire: record and try remaining wires!
+            silent_drop_attempts.append((wire, prompt_tokens))
+            if prompt_tokens is not None and (
+                min_silent_prompt_tokens is None or prompt_tokens < min_silent_prompt_tokens
+            ):
+                min_silent_prompt_tokens = prompt_tokens
+            threshold_tok = (
+                estimate_text_prompt_tokens(system_prompt, prompt, model_name=model)
+                + eff_jump_margin
+            )
+            logger.warning(
+                "OpenAI-compat video silent-drop suspected on %s via wire=%s "
+                "(prompt_tokens=%s < floor=%d).",
+                pid or model or "unknown",
+                wire,
+                prompt_tokens,
+                threshold_tok,
+            )
+            if explicit_wire is not None:
+                break
+            prev_wire = wire
+            fallback_reason = "silent_drop_sentinel"
+            _enqueue_fallback_wires(wire)
+
+        self._clear_cached_openai_video_wire(
+            pid, model, endpoint=endpoint, protocol=protocol
+        )
+        if silent_drop_attempts:
+            tried_desc = ", ".join(
+                f"{w}(prompt_tokens={pt})" for w, pt in silent_drop_attempts
+            )
+            if explicit_wire is not None:
+                raise _OpenAIVideoSilentDropError(
+                    f"Pinned wire={explicit_wire} silent-drop suspected on {pid or model or 'unknown'} "
+                    f"({tried_desc}); cascading to keyframes without caching",
+                    confirmed_all_wires=False,
+                    is_pinned=True,
+                )
+            confirmed_all_wires = (not had_transient_or_budget_abort) and (not pending_wires)
+            raise _OpenAIVideoSilentDropError(
+                f"OpenAI-compat video silent-drop suspected on {pid or model or 'unknown'} "
+                f"({tried_desc}); cascading to keyframes",
+                confirmed_all_wires=confirmed_all_wires,
+                is_pinned=False,
+                transient_cause=last_transient_exc,
+            )
+        if last_wire_exc is not None:
+            if had_transient_or_budget_abort:
+                raise asyncio.TimeoutError(
+                    f"OpenAI-compat video wire fallback budget exhausted after {type(last_wire_exc).__name__}"
+                ) from last_wire_exc
+            raise last_wire_exc
+        raise ValueError(f"OpenAI-compat video failed on {pid or model or 'unknown'} with no viable wire")
 
     async def _call_gemini_native_multimodal(
         self,
@@ -3824,6 +4909,7 @@ class VideoUnderstandingEngine:
         gen_fn = getattr(models_api, "generate_content", None)
         if not callable(gen_fn):
             raise AttributeError("Gemini provider does not expose generate_content")
+        _validate_provider_endpoint_url(provider)
 
         parts: list[Any] = [types.Part.from_text(text=prompt)]
         for raw_p in image_paths:
@@ -4372,6 +5458,7 @@ class VideoUnderstandingEngine:
         taste_provider_id: str = "",
         umo: str = "",
         keyframe_paths: Sequence[str | Path] | None = None,
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest:
         pass1_score = digest.self_score
         eff_pid = str(
@@ -4391,10 +5478,13 @@ class VideoUnderstandingEngine:
             }
             try:
                 cal_params = inspect.signature(calibrate_digest_with_decision_client).parameters
-                if "diag_out" in cal_params or any(
+                has_cal_varkw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in cal_params.values()
-                ):
+                )
+                if "diag_out" in cal_params or has_cal_varkw:
                     cal_kwargs["diag_out"] = diag
+                if not allow_pure_ad_skip and ("allow_pure_ad_skip" in cal_params or has_cal_varkw):
+                    cal_kwargs["allow_pure_ad_skip"] = False
             except (TypeError, ValueError):
                 pass
             calibrated = await calibrate_digest_with_decision_client(digest, **cal_kwargs)
@@ -4543,6 +5633,8 @@ class VideoUnderstandingEngine:
         max_output_tokens: int,
         persona_taste_profile: str = "",
         fallback_reason: str = "",
+        allow_pure_ad_skip: bool = True,
+        ad_signals_out: list[tuple[bool, float | None]] | None = None,
     ) -> VideoDigest | None:
         """DASH audio-only + cover fallback when full video exceeds `max_download_bytes`.
 
@@ -4614,7 +5706,7 @@ class VideoUnderstandingEngine:
                     mode_hint="audio_cover_fallback",
                     max_comments=max(4, preset.max_comments),
                     frame_count=len(image_strs),
-                    enable_ad_filter=self.config.enable_ad_filter,
+                    enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
                     persona_taste_profile=persona_taste_profile,
                 )
                 for pid, prov in audio_providers:
@@ -4684,6 +5776,9 @@ class VideoUnderstandingEngine:
 
         # Path 2: STT transcription + cover image VLM
         transcript = ""
+        stt_sponsored = False
+        stt_ad_was_pure = False
+        stt_sponsored_ratio: float | None = None
         if self.config.use_stt_fallback:
             raw_transcript = await self._try_stt_transcribe(
                 eff_audio_path,
@@ -4701,18 +5796,30 @@ class VideoUnderstandingEngine:
                     decision_client=getattr(self, "decision_client", None),
                 )
                 if stt_ad.is_pure_ad:
-                    return _build_pure_ad_digest(
-                        media,
-                        analysis_depth=preset.name,
-                        reason=stt_ad.reason,
-                        matched_markers=stt_ad.matched_markers,
-                    )
-                cleaned_tr = stt_ad.text.strip()
-                transcript = (
-                    _GD2VettedText(cleaned_tr)
-                    if stt_ad.source == "gd2" and cleaned_tr
-                    else cleaned_tr
-                )
+                    if allow_pure_ad_skip:
+                        return _build_pure_ad_digest(
+                            media,
+                            analysis_depth=preset.name,
+                            reason=stt_ad.reason,
+                            matched_markers=stt_ad.matched_markers,
+                        )
+                    stt_sponsored = True
+                    stt_ad_was_pure = True
+                    stt_sponsored_ratio = stt_ad.removed_ratio
+                    transcript = raw_transcript
+                else:
+                    if stt_ad.removed_count > 0:
+                        stt_sponsored = True
+                        stt_sponsored_ratio = stt_ad.removed_ratio
+                    if not allow_pure_ad_skip:
+                        transcript = raw_transcript
+                    else:
+                        cleaned_tr = stt_ad.text.strip()
+                        transcript = (
+                            _GD2VettedText(cleaned_tr)
+                            if stt_ad.source in ("gd2", "decision") and cleaned_tr
+                            else cleaned_tr
+                        )
             else:
                 transcript = raw_transcript
 
@@ -4728,7 +5835,7 @@ class VideoUnderstandingEngine:
                     max_comments=max(4, preset.max_comments),
                     transcript=transcript,
                     frame_count=len(image_strs),
-                    enable_ad_filter=self.config.enable_ad_filter,
+                    enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
                     persona_taste_profile=persona_taste_profile,
                 )
                 for pid, prov in providers:
@@ -4775,6 +5882,19 @@ class VideoUnderstandingEngine:
                     )
                     digest.audio_status = "inaudible"
                     digest.stt_status = "success"
+                    if stt_sponsored:
+                        if ad_signals_out is not None:
+                            ad_signals_out.append((stt_ad_was_pure, stt_sponsored_ratio))
+                        else:
+                            digest.is_sponsored = True
+                            if stt_sponsored_ratio is not None and (
+                                stt_ad_was_pure
+                                or stt_sponsored_ratio < _PURE_AD_RATIO_THRESHOLD
+                            ):
+                                digest.sponsored_ratio = max(
+                                    float(digest.sponsored_ratio or 0.0),
+                                    float(stt_sponsored_ratio),
+                                )
                     return _annotate_audio_cover_digest(digest)
 
         if rescued_native is not None:
@@ -4792,6 +5912,7 @@ class VideoUnderstandingEngine:
         preset: AnalysisDepthPreset,
         max_output_tokens: int,
         persona_taste_profile: str = "",
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest | None:
         """Tier-3.5: single non-streaming LLM fallback using subtitles/danmaku/comments + optional cover."""
         has_any_signal = bool(
@@ -4826,7 +5947,7 @@ class VideoUnderstandingEngine:
             mode_hint=mode_used,
             max_comments=max(4, preset.max_comments),
             frame_count=len(image_strs),
-            enable_ad_filter=self.config.enable_ad_filter,
+            enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
             persona_taste_profile=persona_taste_profile,
         )
         fallback_tokens = min(max_output_tokens, 2048)
@@ -4855,7 +5976,7 @@ class VideoUnderstandingEngine:
                             mode_hint=mode_used,
                             max_comments=max(4, preset.max_comments),
                             frame_count=0,
-                            enable_ad_filter=self.config.enable_ad_filter,
+                            enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
                             persona_taste_profile=persona_taste_profile,
                         )
                         text, tokens = await self._call_vlm_for_provider(
@@ -4928,6 +6049,7 @@ class VideoUnderstandingEngine:
         umo: str = "",
         fallback_reason: str = "",
         watch_budget_s: float | None = None,
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest:
         """Analyze a Douyin or Bilibili video or photo-carousel note via the 4-tier cascade."""
         watch_deadline: float | None = (
@@ -4942,8 +6064,88 @@ class VideoUnderstandingEngine:
         max_out_tokens = max(
             2048, preset.max_output_tokens, self.config.max_output_tokens
         )
+        pre_sponsored = False
+        pre_ad_was_pure = False
+        pre_sponsored_ratio: float | None = None
+        extra_ad_signals: list[tuple[bool, float | None]] = []
+
+        async def _complete_digest(
+            d: VideoDigest,
+            *,
+            keyframe_paths: Sequence[str | Path] | None = None,
+            refine_taste: bool = True,
+        ) -> VideoDigest:
+            # Step 1: Pass-1 VLM pure-ad promotion strictly from VLM's own observation
+            # (NEVER from safety-valve-rescued pre_ad / stt_ad partial ratios).
+            # Runs BEFORE Pass-2 taste refinement so pure ads skip wasted Decision/LLM calls
+            # and never retain stale `should_share_qq` / `worth_companion_memory` flags.
+            if allow_pure_ad_skip:
+                if (
+                    self.config.enable_ad_filter
+                    and not d.is_pure_ad
+                    and d.is_sponsored
+                    and d.sponsored_ratio is not None
+                    and d.sponsored_ratio >= _PURE_AD_RATIO_THRESHOLD
+                    and not _is_exempt_topic_title(media.title)
+                ):
+                    d = replace(
+                        d,
+                        is_pure_ad=True,
+                        cacheable=False,
+                        should_share_qq=False,
+                        worth_companion_memory=False,
+                    )
+            elif d.is_pure_ad:
+                d = replace(d, is_sponsored=True, is_pure_ad=False)
+
+            # Step 2: Optional Pass-2 taste calibration / refinement (skipped if already pure ad)
+            if refine_taste and not d.is_pure_ad:
+                d = await self._maybe_refine_taste(
+                    d,
+                    persona_taste_profile=persona_taste_profile,
+                    taste_provider_id=taste_provider_id,
+                    umo=umo,
+                    keyframe_paths=keyframe_paths,
+                    allow_pure_ad_skip=allow_pure_ad_skip,
+                )
+
+            # Step 3: Post-refinement invariant enforcement
+            if allow_pure_ad_skip and d.is_pure_ad:
+                if (
+                    d.cacheable
+                    or d.should_share_qq is not False
+                    or d.worth_companion_memory is not False
+                ):
+                    d = replace(
+                        d,
+                        cacheable=False,
+                        should_share_qq=False,
+                        worth_companion_memory=False,
+                    )
+            elif not allow_pure_ad_skip and d.is_pure_ad:
+                d = replace(d, is_sponsored=True, is_pure_ad=False)
+
+            # Step 4: Merge neutral pre-check / STT partial sponsorship metadata AFTER pure-ad
+            # decisions so a safety-valve-rescued short subtitle/STT snippet can NEVER flip
+            # a watched video into `is_pure_ad=True`.
+            ad_signals: list[tuple[bool, float | None]] = []
+            if pre_sponsored:
+                ad_signals.append((pre_ad_was_pure, pre_sponsored_ratio))
+            if extra_ad_signals:
+                ad_signals.extend(extra_ad_signals)
+            if ad_signals:
+                new_ratio = d.sponsored_ratio
+                for was_pure, sig_ratio in ad_signals:
+                    if sig_ratio is not None and (
+                        was_pure or sig_ratio < _PURE_AD_RATIO_THRESHOLD
+                    ):
+                        new_ratio = max(float(new_ratio or 0.0), float(sig_ratio))
+                d = replace(d, is_sponsored=True, sponsored_ratio=new_ratio)
+            return d
 
         # Pre-check pure-ad videos via subtitles + title/desc before spending media/LLM quota.
+        # Only proactive watches (`allow_pure_ad_skip=True`) may skip; reactive/manual watches
+        # ALWAYS understand the full video and attach neutral `is_sponsored` metadata instead.
         if self.config.enable_ad_filter:
             pre_ad: AdFilterResult = await filter_sponsored_segments_async(
                 media.subtitles,
@@ -4952,19 +6154,37 @@ class VideoUnderstandingEngine:
                 decision_client=getattr(self, "decision_client", None),
             )
             if pre_ad.is_pure_ad:
+                if allow_pure_ad_skip:
+                    logger.info(
+                        "Detected pure-ad media %s (%s); skipping multimodal understanding.",
+                        media.media_key,
+                        pre_ad.reason,
+                    )
+                    return _build_pure_ad_digest(
+                        media,
+                        analysis_depth=depth,
+                        reason=pre_ad.reason,
+                        matched_markers=pre_ad.matched_markers,
+                    )
+                pre_sponsored = True
+                pre_ad_was_pure = True
+                pre_sponsored_ratio = pre_ad.removed_ratio
                 logger.info(
-                    "Detected pure-ad media %s (%s); skipping multimodal understanding.",
+                    "Detected sponsored/ad media %s (%s) in reactive watch; continuing full understanding with neutral is_sponsored flag.",
                     media.media_key,
                     pre_ad.reason,
                 )
-                return _build_pure_ad_digest(
-                    media,
-                    analysis_depth=depth,
-                    reason=pre_ad.reason,
-                    matched_markers=pre_ad.matched_markers,
-                )
-            if pre_ad.source == "gd2" and media.subtitles and isinstance(media, VideoMedia):
-                media = replace(media, subtitles=_GD2VettedLines(pre_ad.lines))
+            else:
+                if pre_ad.removed_count > 0:
+                    pre_sponsored = True
+                    pre_sponsored_ratio = pre_ad.removed_ratio
+                if (
+                    allow_pure_ad_skip
+                    and pre_ad.source in ("gd2", "decision")
+                    and media.subtitles
+                    and isinstance(media, VideoMedia)
+                ):
+                    media = replace(media, subtitles=_GD2VettedLines(pre_ad.lines))
 
         if media.media_type == "note":
             note_digest = await self._understand_note(
@@ -4974,12 +6194,10 @@ class VideoUnderstandingEngine:
                 preset=preset,
                 max_output_tokens=max_out_tokens,
                 persona_taste_profile=persona_taste_profile,
+                allow_pure_ad_skip=allow_pure_ad_skip,
             )
-            return await self._maybe_refine_taste(
+            return await _complete_digest(
                 note_digest,
-                persona_taste_profile=persona_taste_profile,
-                taste_provider_id=taste_provider_id,
-                umo=umo,
                 keyframe_paths=local_image_paths,
             )
 
@@ -5071,32 +6289,28 @@ class VideoUnderstandingEngine:
                         max_output_tokens=max_out_tokens,
                         persona_taste_profile=persona_taste_profile,
                         fallback_reason=dl_fail_reason,
+                        allow_pure_ad_skip=allow_pure_ad_skip,
+                        ad_signals_out=extra_ad_signals,
                     )
                     if audio_digest is not None:
-                        return await self._maybe_refine_taste(
-                            audio_digest,
-                            persona_taste_profile=persona_taste_profile,
-                            taste_provider_id=taste_provider_id,
-                            umo=umo,
-                        )
+                        return await _complete_digest(audio_digest)
                 tier35_digest = await self._try_tier35_text_cover_fallback(
                     media,
                     workdir=workdir,
                     preset=preset,
                     max_output_tokens=max_out_tokens,
                     persona_taste_profile=persona_taste_profile,
+                    allow_pure_ad_skip=allow_pure_ad_skip,
                 )
                 if tier35_digest is not None:
-                    return await self._maybe_refine_taste(
-                        tier35_digest,
-                        persona_taste_profile=persona_taste_profile,
-                        taste_provider_id=taste_provider_id,
-                        umo=umo,
-                    )
-                return build_metadata_only_digest(
-                    media,
-                    analysis_depth=depth,
-                    reason=dl_fail_reason or "未提供可下载或本地视频文件",
+                    return await _complete_digest(tier35_digest)
+                return await _complete_digest(
+                    build_metadata_only_digest(
+                        media,
+                        analysis_depth=depth,
+                        reason=dl_fail_reason or "未提供可下载或本地视频文件",
+                    ),
+                    refine_taste=False,
                 )
 
             duration_s = media.duration_s
@@ -5171,6 +6385,7 @@ class VideoUnderstandingEngine:
                     is_long_video=is_long_video_route,
                     watch_deadline=watch_deadline,
                     demoted_provider_ids=watch_demoted_pids,
+                    allow_pure_ad_skip=allow_pure_ad_skip,
                 )
                 if native_digest is not None:
                     if (
@@ -5187,12 +6402,7 @@ class VideoUnderstandingEngine:
                         )
                         rescued_fallback = native_digest
                     else:
-                        return await self._maybe_refine_taste(
-                            native_digest,
-                            persona_taste_profile=persona_taste_profile,
-                            taste_provider_id=taste_provider_id,
-                            umo=umo,
-                        )
+                        return await _complete_digest(native_digest)
 
             # Extract Hybrid Keyframes + Audio once for Tiers 2 & 3
             effective_target_frames = (
@@ -5220,20 +6430,18 @@ class VideoUnderstandingEngine:
                 )
             except Exception as exc:
                 if rescued_fallback is not None:
-                    return await self._maybe_refine_taste(
-                        rescued_fallback,
-                        persona_taste_profile=persona_taste_profile,
-                        taste_provider_id=taste_provider_id,
-                        umo=umo,
-                    )
+                    return await _complete_digest(rescued_fallback)
                 err_brief = format_exc_brief(exc)
                 logger.warning(
                     "Keyframe extraction failed for %s (%s); degrading to metadata_only.",
                     media.media_key,
                     err_brief,
                 )
-                return build_metadata_only_digest(
-                    media, analysis_depth=depth, reason=f"抽帧失败: {err_brief}"
+                return await _complete_digest(
+                    build_metadata_only_digest(
+                        media, analysis_depth=depth, reason=f"抽帧失败: {err_brief}"
+                    ),
+                    refine_taste=False,
                 )
 
             audio_path: Path | None = None
@@ -5280,6 +6488,7 @@ class VideoUnderstandingEngine:
                     is_long_video=is_long_video_route,
                     watch_deadline=watch_deadline,
                     demoted_provider_ids=watch_demoted_pids,
+                    allow_pure_ad_skip=allow_pure_ad_skip,
                 )
                 if tier2_digest is not None:
                     if (
@@ -5295,11 +6504,8 @@ class VideoUnderstandingEngine:
                         )
                         rescued_fallback = tier2_digest
                     else:
-                        return await self._maybe_refine_taste(
+                        return await _complete_digest(
                             tier2_digest,
-                            persona_taste_profile=persona_taste_profile,
-                            taste_provider_id=taste_provider_id,
-                            umo=umo,
                             keyframe_paths=frame_paths,
                         )
 
@@ -5320,6 +6526,8 @@ class VideoUnderstandingEngine:
                 is_long_video=is_long_video_route,
                 watch_deadline=watch_deadline,
                 demoted_provider_ids=watch_demoted_pids,
+                allow_pure_ad_skip=allow_pure_ad_skip,
+                ad_signals_out=extra_ad_signals,
             )
             if tier3_digest is not None:
                 if (
@@ -5327,37 +6535,31 @@ class VideoUnderstandingEngine:
                     and not tier3_digest.is_pure_ad
                     and tier3_digest.mode_used != "keyframes_stt"
                 ):
-                    return await self._maybe_refine_taste(
+                    return await _complete_digest(
                         rescued_fallback,
-                        persona_taste_profile=persona_taste_profile,
-                        taste_provider_id=taste_provider_id,
-                        umo=umo,
                         keyframe_paths=frame_paths,
                     )
-                return await self._maybe_refine_taste(
+                return await _complete_digest(
                     tier3_digest,
-                    persona_taste_profile=persona_taste_profile,
-                    taste_provider_id=taste_provider_id,
-                    umo=umo,
                     keyframe_paths=frame_paths,
                 )
 
             if rescued_fallback is not None:
                 if not rescued_fallback.stt_status:
                     rescued_fallback.stt_status = "empty"
-                return await self._maybe_refine_taste(
+                return await _complete_digest(
                     rescued_fallback,
-                    persona_taste_profile=persona_taste_profile,
-                    taste_provider_id=taste_provider_id,
-                    umo=umo,
                     keyframe_paths=frame_paths,
                 )
 
             # Tier 4: Metadata-Only Grounded Fallback (non-cacheable)
-            return build_metadata_only_digest(
-                media,
-                analysis_depth=depth,
-                reason="所有多模态视觉模型均不可用或拒绝看图",
+            return await _complete_digest(
+                build_metadata_only_digest(
+                    media,
+                    analysis_depth=depth,
+                    reason="所有多模态视觉模型均不可用或拒绝看图",
+                ),
+                refine_taste=False,
             )
 
     async def inspect_video_segment(
@@ -5565,6 +6767,7 @@ class VideoUnderstandingEngine:
                                 platform=media.platform,
                                 media_key=media.media_key,
                                 usage_meta={"duration_s": round(clamped_end - clamped_start, 1)},
+                                duration_s=max(0.0, float(clamped_end - clamped_start)),
                             )
                     except Exception as exc:
                         self._handle_tier1_provider_error(pid, exc)
@@ -5669,6 +6872,7 @@ class VideoUnderstandingEngine:
         preset: AnalysisDepthPreset,
         max_output_tokens: int,
         persona_taste_profile: str = "",
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest:
         if self.config.max_note_images < 0:
             max_imgs = -1
@@ -5714,7 +6918,7 @@ class VideoUnderstandingEngine:
                 mode_hint="note",
                 max_comments=preset.max_comments,
                 frame_count=len(image_strs),
-                enable_ad_filter=self.config.enable_ad_filter,
+                enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
                 persona_taste_profile=persona_taste_profile,
             )
             for pid, prov in self.select_vision_providers(require_audio=False):
@@ -5773,6 +6977,7 @@ class VideoUnderstandingEngine:
         is_long_video: bool = False,
         watch_deadline: float | None = None,
         demoted_provider_ids: list[str] | None = None,
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest | None:
         routes = self.select_native_video_providers(
             preferred_provider_id=preferred_provider_id
@@ -5789,49 +6994,291 @@ class VideoUnderstandingEngine:
             eff_target_bytes,
             hard_encoded_cap_bytes=self._max_inline_video_encoded_bytes,
         )
-        allow_hevc_passthrough = bool(routes) and all(
+        gemini_inline_encoded_cap = min(
+            eff_encoded_cap,
+            GEMINI_INLINE_SAFE_ENCODED_CAP_BYTES,
+        )
+        gemini_inline_raw_limit = max(1, (gemini_inline_encoded_cap * 3) // 4)
+        gemini_inline_target_bytes = min(
+            eff_target_bytes,
+            max(1, int(gemini_inline_raw_limit * 0.95)),
+        )
+        all_gemini_routes = bool(routes) and all(
             r[2] == "native_video_gemini" for r in routes
         )
-        safe_stem = re.sub(r"[^A-Za-z0-9_-]", "_", media.media_id or "video")
-        try:
-            compressed_path = await compress_for_native_video(
-                video_path,
-                workdir / f"{safe_stem}_native.mp4",
-                target_bytes=eff_target_bytes,
-                max_duration_s=native_limit_s,
-                max_encoded_bytes=eff_encoded_cap,
-                allow_hevc_passthrough=allow_hevc_passthrough,
-                ffmpeg_bin=self.config.ffmpeg_path,
-                ffprobe_bin=self.config.ffprobe_path,
+        default_inline_encoded_cap = (
+            gemini_inline_encoded_cap if all_gemini_routes else eff_encoded_cap
+        )
+        default_inline_target_bytes = (
+            gemini_inline_target_bytes if all_gemini_routes else eff_target_bytes
+        )
+        allow_hevc_passthrough = all_gemini_routes
+
+        def _is_files_api_route(route_item: tuple[str, Any, str]) -> bool:
+            return (
+                route_item[2] == "native_video_gemini"
+                and gemini_provider_supports_files_api(route_item[1])
+                and not self._is_gemini_files_api_unsupported(route_item[1])
             )
-            mp4_bytes = await asyncio.to_thread(compressed_path.read_bytes)
-        except Exception as exc:
+
+        safe_stem = re.sub(r"[^A-Za-z0-9_-]", "_", media.media_id or "video")
+        src_size_bytes = 0
+        try:
+            if video_path.is_file():
+                src_size_bytes = video_path.stat().st_size
+        except OSError:
+            src_size_bytes = 0
+
+        files_api_path: Path | None = None
+        inline_path: Path | None = None
+        mp4_bytes: bytes = b""
+        inline_prepared = False
+        inline_unavailable = False
+        gemini_inline_path: Path | None = None
+        gemini_mp4_bytes: bytes = b""
+        gemini_inline_attempted = False
+        deferred_inline_compress = (
+            bool(routes)
+            and _is_files_api_route(routes[0])
+            and GEMINI_FILES_API_THRESHOLD_BYTES
+            <= src_size_bytes
+            <= GEMINI_FILES_API_MAX_BYTES
+        )
+
+        async def _ensure_inline_payload(
+            *, for_gemini: bool = False
+        ) -> tuple[Path | None, bytes]:
+            nonlocal inline_path, mp4_bytes, inline_prepared, inline_unavailable
+            nonlocal gemini_inline_path, gemini_mp4_bytes, gemini_inline_attempted
+            if for_gemini:
+                if gemini_mp4_bytes:
+                    return gemini_inline_path, gemini_mp4_bytes
+                if (
+                    mp4_bytes
+                    and estimate_base64_encoded_bytes(len(mp4_bytes))
+                    <= gemini_inline_encoded_cap
+                ):
+                    gemini_inline_path = inline_path
+                    gemini_mp4_bytes = mp4_bytes
+                    gemini_inline_attempted = True
+                    return gemini_inline_path, gemini_mp4_bytes
+                if inline_path is not None and inline_path.is_file():
+                    try:
+                        inl_size = inline_path.stat().st_size
+                    except OSError:
+                        inl_size = 0
+                    if (
+                        inl_size > 0
+                        and estimate_base64_encoded_bytes(inl_size)
+                        <= gemini_inline_encoded_cap
+                    ):
+                        raw = await asyncio.to_thread(inline_path.read_bytes)
+                        if raw:
+                            gemini_inline_path = inline_path
+                            gemini_mp4_bytes = raw
+                            gemini_inline_attempted = True
+                            if not mp4_bytes:
+                                mp4_bytes = raw
+                            return gemini_inline_path, gemini_mp4_bytes
+                if gemini_inline_attempted:
+                    return gemini_inline_path, gemini_mp4_bytes
+                gemini_inline_attempted = True
+                dst_name = (
+                    f"{safe_stem}_native_gemini.mp4"
+                    if inline_prepared
+                    else f"{safe_stem}_native.mp4"
+                )
+                try:
+                    comp = await compress_for_native_video(
+                        video_path,
+                        workdir / dst_name,
+                        target_bytes=gemini_inline_target_bytes,
+                        max_duration_s=native_limit_s,
+                        max_encoded_bytes=gemini_inline_encoded_cap,
+                        allow_hevc_passthrough=allow_hevc_passthrough,
+                        ffmpeg_bin=self.config.ffmpeg_path,
+                        ffprobe_bin=self.config.ffprobe_path,
+                    )
+                    comp_size = comp.stat().st_size if comp.is_file() else 0
+                except Exception as exc:
+                    logger.info(
+                        "Tier 1 Gemini inline video compression skipped for %s (%s).",
+                        media.media_key,
+                        format_exc_brief(exc),
+                    )
+                    if not inline_prepared and all_gemini_routes:
+                        inline_prepared = True
+                        inline_unavailable = True
+                    return None, b""
+                if comp_size <= 0:
+                    if not inline_prepared and all_gemini_routes:
+                        inline_prepared = True
+                        inline_unavailable = True
+                    return None, b""
+                if estimate_base64_encoded_bytes(comp_size) > gemini_inline_encoded_cap:
+                    if not inline_prepared and all_gemini_routes:
+                        inline_prepared = True
+                        inline_unavailable = True
+                    return comp, b""
+                gemini_inline_path = comp
+                gemini_mp4_bytes = await asyncio.to_thread(comp.read_bytes)
+                if not inline_prepared and gemini_mp4_bytes:
+                    inline_prepared = True
+                    inline_path = comp
+                    mp4_bytes = gemini_mp4_bytes
+                return gemini_inline_path, gemini_mp4_bytes
+
+            if inline_prepared:
+                return inline_path, mp4_bytes
+            inline_prepared = True
+            try:
+                comp = await compress_for_native_video(
+                    video_path,
+                    workdir / f"{safe_stem}_native.mp4",
+                    target_bytes=default_inline_target_bytes,
+                    max_duration_s=native_limit_s,
+                    max_encoded_bytes=default_inline_encoded_cap,
+                    allow_hevc_passthrough=allow_hevc_passthrough,
+                    ffmpeg_bin=self.config.ffmpeg_path,
+                    ffprobe_bin=self.config.ffprobe_path,
+                )
+                comp_size = comp.stat().st_size if comp.is_file() else 0
+            except Exception as exc:
+                logger.info(
+                    "Tier 1 inline video compression skipped for %s (%s).",
+                    media.media_key,
+                    format_exc_brief(exc),
+                )
+                inline_unavailable = True
+                if default_inline_encoded_cap <= gemini_inline_encoded_cap:
+                    gemini_inline_attempted = True
+                return None, b""
+            if comp_size <= 0:
+                inline_unavailable = True
+                if default_inline_encoded_cap <= gemini_inline_encoded_cap:
+                    gemini_inline_attempted = True
+                return None, b""
+            if estimate_base64_encoded_bytes(comp_size) > default_inline_encoded_cap:
+                inline_unavailable = True
+                if default_inline_encoded_cap <= gemini_inline_encoded_cap:
+                    gemini_inline_attempted = True
+                return comp, b""
+            inline_path = comp
+            mp4_bytes = await asyncio.to_thread(comp.read_bytes)
+            if (
+                mp4_bytes
+                and estimate_base64_encoded_bytes(len(mp4_bytes))
+                <= gemini_inline_encoded_cap
+            ):
+                gemini_inline_path = comp
+                gemini_mp4_bytes = mp4_bytes
+                gemini_inline_attempted = True
+            return inline_path, mp4_bytes
+
+        if watch_deadline is not None and (float(watch_deadline) - self._clock()) <= 0.0:
             logger.info(
-                "Tier 1 video compression skipped for %s (%s); cascading to Tier 2.",
+                "Tier 1 skipped for %s: watch deadline already exhausted before compression.",
                 media.media_key,
-                format_exc_brief(exc),
             )
             return None
 
-        if not mp4_bytes:
-            return None
-        encoded_bytes = estimate_base64_encoded_bytes(len(mp4_bytes))
-        if encoded_bytes > eff_encoded_cap:
-            logger.info(
-                "Tier 1 inline video too large for %s (raw=%.1f MiB, base64=%.1f MiB > cap=%.1f MiB); "
-                "cascading to Tier 2/3 keyframes.",
-                media.media_key,
-                len(mp4_bytes) / (1024 * 1024),
-                encoded_bytes / (1024 * 1024),
-                eff_encoded_cap / (1024 * 1024),
-            )
-            return None
+        if deferred_inline_compress:
+            # Primary Gemini route supports Files API and source is 15..100 MiB:
+            # avoid lossy re-encode to 9.5 MB and avoid loading 100 MiB into Python RAM.
+            try:
+                files_api_path = await compress_for_native_video(
+                    video_path,
+                    workdir / f"{safe_stem}_files.mp4",
+                    target_bytes=GEMINI_FILES_API_MAX_BYTES,
+                    max_duration_s=native_limit_s,
+                    max_encoded_bytes=None,
+                    allow_hevc_passthrough=True,
+                    ffmpeg_bin=self.config.ffmpeg_path,
+                    ffprobe_bin=self.config.ffprobe_path,
+                )
+                files_size = files_api_path.stat().st_size if files_api_path.is_file() else 0
+                if files_size <= 0 or files_size > GEMINI_FILES_API_MAX_BYTES:
+                    files_api_path = None
+            except Exception as exc:
+                logger.info(
+                    "Tier 1 Files API passthrough prep skipped for %s (%s); falling back to inline compression.",
+                    media.media_key,
+                    format_exc_brief(exc),
+                )
+                files_api_path = None
+
+        if files_api_path is None:
+            try:
+                compressed_path = await compress_for_native_video(
+                    video_path,
+                    workdir / f"{safe_stem}_native.mp4",
+                    target_bytes=default_inline_target_bytes,
+                    max_duration_s=native_limit_s,
+                    max_encoded_bytes=default_inline_encoded_cap,
+                    allow_hevc_passthrough=allow_hevc_passthrough,
+                    ffmpeg_bin=self.config.ffmpeg_path,
+                    ffprobe_bin=self.config.ffprobe_path,
+                )
+                comp_size = compressed_path.stat().st_size if compressed_path.is_file() else 0
+            except Exception as exc:
+                logger.info(
+                    "Tier 1 video compression skipped for %s (%s); cascading to Tier 2.",
+                    media.media_key,
+                    format_exc_brief(exc),
+                )
+                return None
+
+            if comp_size <= 0:
+                return None
+            encoded_bytes = estimate_base64_encoded_bytes(comp_size)
+            if encoded_bytes > default_inline_encoded_cap:
+                files_api_routes = [r for r in routes if _is_files_api_route(r)]
+                if files_api_routes and comp_size <= GEMINI_FILES_API_MAX_BYTES:
+                    logger.info(
+                        "Tier 1 inline video exceeds Base64 cap for %s (raw=%.1f MiB, base64=%.1f MiB > cap=%.1f MiB); "
+                        "routing to %d Gemini Files API capable route(s) without eager RAM read.",
+                        media.media_key,
+                        comp_size / (1024 * 1024),
+                        encoded_bytes / (1024 * 1024),
+                        default_inline_encoded_cap / (1024 * 1024),
+                        len(files_api_routes),
+                    )
+                    routes = files_api_routes
+                    files_api_path = compressed_path
+                    inline_prepared = True
+                    inline_unavailable = True
+                    if default_inline_encoded_cap <= gemini_inline_encoded_cap:
+                        gemini_inline_attempted = True
+                else:
+                    logger.info(
+                        "Tier 1 inline video too large for %s (raw=%.1f MiB, base64=%.1f MiB > cap=%.1f MiB); "
+                        "cascading to Tier 2/3 keyframes.",
+                        media.media_key,
+                        comp_size / (1024 * 1024),
+                        encoded_bytes / (1024 * 1024),
+                        default_inline_encoded_cap / (1024 * 1024),
+                    )
+                    return None
+            else:
+                inline_path = compressed_path
+                inline_prepared = True
+                all_files_api = bool(routes) and all(_is_files_api_route(r) for r in routes)
+                if all_files_api and comp_size >= GEMINI_FILES_API_THRESHOLD_BYTES:
+                    files_api_path = compressed_path
+                else:
+                    mp4_bytes = await asyncio.to_thread(compressed_path.read_bytes)
+                    if not mp4_bytes:
+                        return None
+                    if encoded_bytes <= gemini_inline_encoded_cap:
+                        gemini_inline_path = compressed_path
+                        gemini_mp4_bytes = mp4_bytes
+                        gemini_inline_attempted = True
 
         prompt = _build_user_prompt(
             media,
             mode_hint="native_video",
             max_comments=preset.max_comments,
-            enable_ad_filter=self.config.enable_ad_filter,
+            enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
             persona_taste_profile=persona_taste_profile,
         )
 
@@ -5906,27 +7353,46 @@ class VideoUnderstandingEngine:
             max(float(self.config.llm_timeout_s), float(timeout_override_s or 0.0)),
             total_budget_s,
         )
-        primary_hop_cap = (
-            min(
+        if self._tier1_attempt_timeout_explicit:
+            primary_hop_cap = per_attempt_cap
+        elif constrained and float(self.config.llm_timeout_s) > DEFAULT_TIER1_PRIMARY_TIMEOUT_S:
+            # Respect generous explicit reactive + understanding timeout budgets (e.g. 600s)
+            primary_hop_cap = min(float(self.config.llm_timeout_s), total_budget_s)
+        else:
+            primary_hop_cap = min(
                 float(self.config.llm_timeout_s),
                 DEFAULT_TIER1_PRIMARY_TIMEOUT_S,
                 total_budget_s,
             )
-            if not self._tier1_attempt_timeout_explicit
-            else per_attempt_cap
-        )
-        backup_hop_cap = (
-            min(
+
+        if self._tier1_attempt_timeout_explicit:
+            backup_hop_cap = per_attempt_cap
+        elif is_long_video:
+            backup_hop_cap = min(
                 float(self.config.llm_timeout_s),
-                DEFAULT_TIER1_PRIMARY_TIMEOUT_S,
+                max(
+                    DEFAULT_TIER1_PRIMARY_TIMEOUT_S,
+                    total_budget_s * 0.35 if constrained else DEFAULT_TIER1_PRIMARY_TIMEOUT_S,
+                ),
             )
-            if (is_long_video and not self._tier1_attempt_timeout_explicit)
-            else per_attempt_cap
-        )
+        elif constrained and float(self.config.llm_timeout_s) > DEFAULT_TIER1_PRIMARY_TIMEOUT_S:
+            backup_hop_cap = min(
+                float(self.config.llm_timeout_s),
+                max(per_attempt_cap, DEFAULT_TIER1_SHORT_VIABLE_HOP_S),
+            )
+        else:
+            backup_hop_cap = per_attempt_cap
 
         for idx, (pid, prov, mode_name) in enumerate(routes):
             elapsed = 0.0 if idx == 0 else max(0.0, self._clock() - tier1_started)
             remaining = total_budget_s - elapsed
+            if idx == 0 and remaining <= 0.05:
+                logger.info(
+                    "Tier 1 cascade budget exhausted before hop 0 (%.1fs elapsed / %.1fs budget); skipping compression/upload and cascading to Tier 2/3.",
+                    elapsed,
+                    total_budget_s,
+                )
+                break
             if idx > 0 and remaining < min_fallback_s:
                 logger.info(
                     "Tier 1 cascade budget exhausted (%.1fs/%.1fs); skipping remaining %d route(s) and cascading to Tier 2/3.",
@@ -5945,16 +7411,18 @@ class VideoUnderstandingEngine:
             elif timeout_override_s is not None and (not clean_pref or pid == clean_pref):
                 override_s = float(timeout_override_s)
                 if constrained and is_long_video and has_backups:
-                    healthy_primary = min(override_s, DEFAULT_TIER1_LONG_REACTIVE_HOP_CAP_S)
-                    if remaining >= healthy_primary + min_fallback_s:
-                        reserve = (
-                            min_viable_hop_s
-                            if remaining >= healthy_primary + min_viable_hop_s
-                            else min_fallback_s
+                    # Proportional remaining-budget allocation: never hard-clamp generous
+                    # long budgets (e.g. request_timeout_s=600) at 90s; reserve 25% (bounded
+                    # by [min_fallback_s, min_viable_hop_s]) for Tier 1 backups when room allows.
+                    soft_tight_floor = min(override_s, DEFAULT_TIER1_LONG_REACTIVE_HOP_CAP_S)
+                    if remaining >= soft_tight_floor + min_fallback_s:
+                        reserve = max(
+                            min_fallback_s,
+                            min(min_viable_hop_s, remaining * 0.25),
                         )
-                        desired = min(override_s, max(healthy_primary, remaining - reserve))
+                        desired = min(override_s, max(soft_tight_floor, remaining - reserve))
                     else:
-                        desired = min(healthy_primary, remaining)
+                        desired = min(soft_tight_floor, remaining)
                 elif constrained and has_backups:
                     if remaining >= min_viable_hop_s + min_fallback_s:
                         desired = min(
@@ -5976,10 +7444,15 @@ class VideoUnderstandingEngine:
                     if remaining > 0
                     else primary_hop_cap
                 )
-                if has_backups and remaining >= min_viable_hop_s + per_attempt_cap:
+                backup_need = (
+                    min_fallback_s
+                    if (constrained and float(self.config.llm_timeout_s) > DEFAULT_TIER1_PRIMARY_TIMEOUT_S)
+                    else per_attempt_cap
+                )
+                if has_backups and remaining >= min_viable_hop_s + backup_need:
                     desired = min(
                         desired,
-                        max(min_viable_hop_s, remaining - per_attempt_cap),
+                        max(min_viable_hop_s, remaining - backup_need),
                     )
                 attempt_timeout = desired
             else:
@@ -6001,30 +7474,150 @@ class VideoUnderstandingEngine:
                 if (is_long_video and clean_pref and pid == clean_pref)
                 else "video_understand_native"
             )
+            hop_started = self._clock()
             try:
                 if mode_name == "native_video_gemini":
-                    text, tokens = await self._call_gemini_native_video(
-                        prov,
-                        mp4_bytes,
-                        prompt,
-                        max_output_tokens=max_output_tokens,
-                        timeout_override_s=attempt_timeout,
-                        usage_scene=tier1_scene,
-                        platform=media.platform,
-                        media_key=media.media_key,
-                        usage_meta={
-                            "tier": "1",
-                            "depth": preset.name,
-                            "long_video": bool(is_long_video),
-                        },
-                    )
+                    route_uses_files_api = _is_files_api_route((pid, prov, mode_name))
+                    candidate_files_path: Path | None = None
+                    if route_uses_files_api:
+                        if files_api_path is not None:
+                            candidate_files_path = files_api_path
+                        elif (
+                            inline_path is not None
+                            and mp4_bytes
+                            and estimate_base64_encoded_bytes(len(mp4_bytes))
+                            > gemini_inline_encoded_cap
+                        ):
+                            candidate_files_path = inline_path
+
+                    if candidate_files_path is not None:
+                        try:
+                            text, tokens = await self._call_gemini_native_video(
+                                prov,
+                                b"",
+                                prompt,
+                                max_output_tokens=max_output_tokens,
+                                timeout_override_s=attempt_timeout,
+                                usage_scene=tier1_scene,
+                                platform=media.platform,
+                                media_key=media.media_key,
+                                usage_meta={
+                                    "tier": "1",
+                                    "depth": preset.name,
+                                    "long_video": bool(is_long_video),
+                                },
+                                video_path=candidate_files_path,
+                                inline_encoded_cap_bytes=gemini_inline_encoded_cap,
+                            )
+                        except _GeminiFilesApiInlineFallbackNeeded:
+                            # Files API failed (e.g. proxy 404/501, KeyError, or transient upload failure)
+                            # and raw video exceeded Gemini's 19 MiB inline cap: check remaining hop
+                            # budget FIRST before running potentially costly FFmpeg re-encoding, then
+                            # compress under the 19 MiB cap and re-check remaining budget before retry.
+                            rem_before_compress = attempt_timeout - max(
+                                0.0, self._clock() - hop_started
+                            )
+                            if rem_before_compress <= 0.05:
+                                raise asyncio.TimeoutError(
+                                    "Tier 1 Gemini inline fallback timeout budget exhausted after Files API failure"
+                                )
+                            _inl_p, inl_bytes = await _ensure_inline_payload(for_gemini=True)
+                            if not inl_bytes:
+                                raise
+                            rem_after_files = attempt_timeout - max(
+                                0.0, self._clock() - hop_started
+                            )
+                            if rem_after_files <= 0.05:
+                                raise asyncio.TimeoutError(
+                                    "Tier 1 Gemini inline fallback timeout budget exhausted after inline compression"
+                                )
+                            rem_retry = min(attempt_timeout, max(0.1, rem_after_files))
+                            text, tokens = await self._call_gemini_native_video(
+                                prov,
+                                inl_bytes,
+                                prompt,
+                                max_output_tokens=max_output_tokens,
+                                timeout_override_s=rem_retry,
+                                usage_scene=tier1_scene,
+                                platform=media.platform,
+                                media_key=media.media_key,
+                                usage_meta={
+                                    "tier": "1",
+                                    "depth": preset.name,
+                                    "long_video": bool(is_long_video),
+                                },
+                                video_path=_inl_p,
+                                allow_files_api=False,
+                                inline_encoded_cap_bytes=gemini_inline_encoded_cap,
+                            )
+                    else:
+                        had_gemini_ready = bool(gemini_mp4_bytes)
+                        _inl_p, inl_bytes = await _ensure_inline_payload(for_gemini=True)
+                        if not inl_bytes and not (route_uses_files_api and _inl_p is not None):
+                            logger.info(
+                                "Tier 1 (%s) skipped on %s: inline payload unavailable.",
+                                mode_name,
+                                pid,
+                            )
+                            continue
+                        if had_gemini_ready:
+                            eff_gem_timeout = attempt_timeout
+                        else:
+                            rem_after_prep = attempt_timeout - max(
+                                0.0, self._clock() - hop_started
+                            )
+                            if rem_after_prep <= 0.05:
+                                raise asyncio.TimeoutError(
+                                    "Tier 1 Gemini timeout budget exhausted during inline compression"
+                                )
+                            eff_gem_timeout = min(attempt_timeout, max(0.1, rem_after_prep))
+                        gem_extra: dict[str, Any] = {}
+                        if route_uses_files_api and _inl_p is not None:
+                            gem_extra["video_path"] = _inl_p
+                        text, tokens = await self._call_gemini_native_video(
+                            prov,
+                            inl_bytes,
+                            prompt,
+                            max_output_tokens=max_output_tokens,
+                            timeout_override_s=eff_gem_timeout,
+                            usage_scene=tier1_scene,
+                            platform=media.platform,
+                            media_key=media.media_key,
+                            usage_meta={
+                                "tier": "1",
+                                "depth": preset.name,
+                                "long_video": bool(is_long_video),
+                            },
+                            inline_encoded_cap_bytes=gemini_inline_encoded_cap,
+                            **gem_extra,
+                        )
                 else:
+                    had_inline_ready = inline_prepared
+                    _inl_p, inl_bytes = await _ensure_inline_payload()
+                    if not inl_bytes:
+                        logger.info(
+                            "Tier 1 (%s) skipped on %s: inline video exceeds Base64 cap.",
+                            mode_name,
+                            pid,
+                        )
+                        continue
+                    if had_inline_ready:
+                        eff_oai_timeout = attempt_timeout
+                    else:
+                        rem_after_prep = attempt_timeout - max(
+                            0.0, self._clock() - hop_started
+                        )
+                        if rem_after_prep <= 0.05:
+                            raise asyncio.TimeoutError(
+                                "Tier 1 OpenAI timeout budget exhausted during inline compression"
+                            )
+                        eff_oai_timeout = min(attempt_timeout, max(0.1, rem_after_prep))
                     text, tokens = await self._call_openai_compat_video(
                         prov,
-                        mp4_bytes,
+                        inl_bytes,
                         prompt,
                         max_output_tokens=max_output_tokens,
-                        timeout_override_s=attempt_timeout,
+                        timeout_override_s=eff_oai_timeout,
                         usage_scene=tier1_scene,
                         platform=media.platform,
                         media_key=media.media_key,
@@ -6033,6 +7626,7 @@ class VideoUnderstandingEngine:
                             "depth": preset.name,
                             "long_video": bool(is_long_video),
                         },
+                        duration_s=media.duration_s if media.duration_s > 0 else None,
                     )
             except Exception as exc:
                 self._handle_tier1_provider_error(pid, exc)
@@ -6083,6 +7677,7 @@ class VideoUnderstandingEngine:
         is_long_video: bool = False,
         watch_deadline: float | None = None,
         demoted_provider_ids: list[str] | None = None,
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest | None:
         raw_providers = self.select_vision_providers(
             require_audio=True,
@@ -6111,7 +7706,7 @@ class VideoUnderstandingEngine:
             max_comments=preset.max_comments,
             frame_count=len(frame_strs),
             is_contact_sheet=preset.contact_sheet,
-            enable_ad_filter=self.config.enable_ad_filter,
+            enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
             persona_taste_profile=persona_taste_profile,
         )
         for idx, (pid, prov) in enumerate(providers):
@@ -6205,6 +7800,8 @@ class VideoUnderstandingEngine:
         is_long_video: bool = False,
         watch_deadline: float | None = None,
         demoted_provider_ids: list[str] | None = None,
+        allow_pure_ad_skip: bool = True,
+        ad_signals_out: list[tuple[bool, float | None]] | None = None,
     ) -> VideoDigest | None:
         raw_providers = self.select_vision_providers(
             require_audio=False,
@@ -6224,7 +7821,8 @@ class VideoUnderstandingEngine:
         # Skip redundant STT when valid subtitles already have substantial content (>= 60 chars).
         effective_subs = list(media.subtitles or ())
         if (
-            effective_subs
+            allow_pure_ad_skip
+            and effective_subs
             and self.config.enable_ad_filter
             and not isinstance(media.subtitles, _GD2VettedLines)
         ):
@@ -6239,6 +7837,9 @@ class VideoUnderstandingEngine:
         )
         transcript = ""
         stt_status = "skipped"
+        stt_sponsored = False
+        stt_ad_was_pure = False
+        stt_sponsored_ratio: float | None = None
         if has_substantial_subs:
             logger.debug(
                 "Skipping STT for %s because valid subtitles already contain >= %d chars.",
@@ -6263,23 +7864,35 @@ class VideoUnderstandingEngine:
                     decision_client=getattr(self, "decision_client", None),
                 )
                 if stt_ad.is_pure_ad:
-                    logger.info(
-                        "STT transcript detected pure-ad media %s (%s); skipping.",
-                        media.media_key,
-                        stt_ad.reason,
-                    )
-                    return _build_pure_ad_digest(
-                        media,
-                        analysis_depth=preset.name,
-                        reason=stt_ad.reason,
-                        matched_markers=stt_ad.matched_markers,
-                    )
-                cleaned_tr = stt_ad.text.strip()
-                transcript = (
-                    _GD2VettedText(cleaned_tr)
-                    if stt_ad.source == "gd2" and cleaned_tr
-                    else cleaned_tr
-                )
+                    if allow_pure_ad_skip:
+                        logger.info(
+                            "STT transcript detected pure-ad media %s (%s); skipping.",
+                            media.media_key,
+                            stt_ad.reason,
+                        )
+                        return _build_pure_ad_digest(
+                            media,
+                            analysis_depth=preset.name,
+                            reason=stt_ad.reason,
+                            matched_markers=stt_ad.matched_markers,
+                        )
+                    stt_sponsored = True
+                    stt_ad_was_pure = True
+                    stt_sponsored_ratio = stt_ad.removed_ratio
+                    transcript = raw_transcript
+                else:
+                    if stt_ad.removed_count > 0:
+                        stt_sponsored = True
+                        stt_sponsored_ratio = stt_ad.removed_ratio
+                    if not allow_pure_ad_skip:
+                        transcript = raw_transcript
+                    else:
+                        cleaned_tr = stt_ad.text.strip()
+                        transcript = (
+                            _GD2VettedText(cleaned_tr)
+                            if stt_ad.source in ("gd2", "decision") and cleaned_tr
+                            else cleaned_tr
+                        )
             else:
                 transcript = raw_transcript
             if transcript:
@@ -6310,7 +7923,7 @@ class VideoUnderstandingEngine:
             transcript=transcript,
             frame_count=len(frame_strs),
             is_contact_sheet=preset.contact_sheet,
-            enable_ad_filter=self.config.enable_ad_filter,
+            enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
             persona_taste_profile=persona_taste_profile,
         )
 
@@ -6386,5 +7999,18 @@ class VideoUnderstandingEngine:
                 tokens_est=tokens,
             )
             digest.stt_status = stt_status
+            if stt_sponsored:
+                if ad_signals_out is not None:
+                    ad_signals_out.append((stt_ad_was_pure, stt_sponsored_ratio))
+                else:
+                    digest.is_sponsored = True
+                    if stt_sponsored_ratio is not None and (
+                        stt_ad_was_pure
+                        or stt_sponsored_ratio < _PURE_AD_RATIO_THRESHOLD
+                    ):
+                        digest.sponsored_ratio = max(
+                            float(digest.sponsored_ratio or 0.0),
+                            float(stt_sponsored_ratio),
+                        )
             return digest
         return None

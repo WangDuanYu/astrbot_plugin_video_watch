@@ -2170,7 +2170,7 @@ class VideoWatchWebAPI:
 
         return _ok(
             {
-                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.5.9")),
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.5.10")),
                 "ui": {
                     "theme": ui_theme,
                 },
@@ -2242,6 +2242,7 @@ class VideoWatchWebAPI:
                         2,
                     ),
                     "understanding_timeout_s": _safe_int(und.get("understanding_timeout_s", 60), 60, lo=5),
+                    "video_wire_format": str(und.get("video_wire_format") or "auto").strip().lower(),
                     "stt_available": stt_info["available"],
                     "stt_provider_id": stt_info["effective_id"],
                     "configured_stt_provider_id": configured_stt_id,
@@ -3997,6 +3998,8 @@ class VideoWatchWebAPI:
                 "digest_version": _safe_int(getattr(digest, "digest_version", 1), 1, lo=1),
                 "tname": str(getattr(digest, "tname", "") or ""),
                 "is_pure_ad": bool(getattr(digest, "is_pure_ad", False)),
+                "is_sponsored": bool(getattr(digest, "is_sponsored", False)),
+                "sponsored_ratio": getattr(digest, "sponsored_ratio", None),
                 "mode_used": str(getattr(digest, "mode_used", "") or ""),
                 "confidence": str(getattr(digest, "confidence", "") or ""),
                 "elapsed_s": elapsed_s,
@@ -4595,7 +4598,7 @@ class VideoWatchWebAPI:
                     target_ref,
                     depth=depth_arg,
                     force_refresh=True,
-                    source_channel=str(row.get("source_channel") or "webui_retry"),
+                    source_channel="webui_retry",
                     collect_thumbs=False,
                 )
                 elapsed_s = round(max(0.01, time.perf_counter() - started), 2)

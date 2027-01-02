@@ -24,6 +24,10 @@ VALID_VIDEO_STATES: frozenset[str] = frozenset(
 )
 ThinkingMode = Literal["inherit", "low", "off"]
 VALID_THINKING_MODES: frozenset[str] = frozenset(("inherit", "low", "off"))
+VideoWireFormatConfig = Literal["auto", "video_url", "input_video", "image_url"]
+VALID_VIDEO_WIRE_FORMATS: frozenset[str] = frozenset(
+    ("auto", "video_url", "input_video", "image_url")
+)
 VALID_ANALYSIS_DEPTHS: frozenset[str] = frozenset(("lean", "standard", "deep"))
 VALID_AUDIO_STATUSES: frozenset[str] = frozenset(
     ("", "speech", "music_only", "silent", "inaudible")
@@ -601,6 +605,9 @@ class VideoDigest:
     source_tag: str = ""
     cacheable: bool = True
     is_pure_ad: bool = False
+    is_sponsored: bool = False
+    sponsored_ratio: float | None = None
+    visual_observed: bool | None = None
     taste_reason: str = ""
     persona_affinity: PersonaAffinity = ""
     digest_version: int = 1
@@ -627,6 +634,11 @@ class VideoDigest:
             self.digest_checked_at = _safe_optional_float(self.digest_checked_at)
         self.should_share_qq = _safe_optional_bool(self.should_share_qq)
         self.worth_companion_memory = _safe_optional_bool(self.worth_companion_memory)
+        self.is_pure_ad = _safe_bool(self.is_pure_ad, False)
+        self.is_sponsored = _safe_bool(self.is_sponsored, False) or self.is_pure_ad
+        self.sponsored_ratio = _safe_optional_ratio(self.sponsored_ratio)
+        self.cacheable = _safe_bool(self.cacheable, True)
+        self.visual_observed = _safe_optional_bool(self.visual_observed)
 
     @property
     def aweme_id(self) -> str:
@@ -683,6 +695,9 @@ class VideoDigest:
             source_tag=str(data.get("source_tag", "")),
             cacheable=_safe_bool(data.get("cacheable"), True),
             is_pure_ad=_safe_bool(data.get("is_pure_ad"), False),
+            is_sponsored=_safe_bool(data.get("is_sponsored"), False),
+            sponsored_ratio=_safe_optional_ratio(data.get("sponsored_ratio")),
+            visual_observed=_safe_optional_bool(data.get("visual_observed")),
             taste_reason=_safe_taste_reason(data.get("taste_reason")),
             persona_affinity=normalize_persona_affinity(data.get("persona_affinity")),
             digest_version=max(1, _safe_int(data.get("digest_version"), 1)),
@@ -758,6 +773,13 @@ class VideoDigest:
                 lines.append(f"- {item}")
         if self.tags:
             lines.append("标签：" + " ".join(f"#{t.lstrip('#')}" for t in self.tags[:8]))
+        if self.is_sponsored and not self.is_pure_ad:
+            if self.sponsored_ratio is not None and self.sponsored_ratio > 0:
+                lines.append(
+                    f"商业/推广标记：包含推广或恰饭内容（约 {int(round(self.sponsored_ratio * 100))}%）"
+                )
+            else:
+                lines.append("商业/推广标记：包含推广或恰饭内容")
         if self.confidence == "metadata_only":
             lines.append("（本次仅获取到标题/文案/评论等文字信息，未实际看到画面。）")
         text = "\n".join(lines).strip()
@@ -1207,6 +1229,7 @@ class WatchConfig:
     taste_provider_id: str = ""
     use_stt_fallback: bool = True
     thinking_mode: ThinkingMode = "inherit"
+    video_wire_format: VideoWireFormatConfig = "auto"
     max_output_tokens: int = 4096
     llm_timeout_s: float = 60.0
     digest_cache_ttl_s: int = 86_400
@@ -1389,6 +1412,7 @@ class WatchConfig:
             ("taste_provider_id", "taste_provider_id"),
             ("use_stt_fallback", "use_stt_fallback"),
             ("thinking_mode", "thinking_mode"),
+            ("video_wire_format", "video_wire_format"),
             ("max_output_tokens", "max_output_tokens"),
             ("understanding_timeout_s", "llm_timeout_s"),
             ("enable_ad_filter", "enable_ad_filter"),
@@ -1540,6 +1564,12 @@ class WatchConfig:
         ).strip().lower()
         if thinking_mode not in VALID_THINKING_MODES:
             thinking_mode = defaults.thinking_mode
+        video_wire_format = str(
+            cfg.get("video_wire_format", defaults.video_wire_format)
+            or defaults.video_wire_format
+        ).strip().lower()
+        if video_wire_format not in VALID_VIDEO_WIRE_FORMATS:
+            video_wire_format = defaults.video_wire_format
 
         fallbacks = _parse_list_or_csv(
             cfg.get("fallback_provider_ids", defaults.fallback_provider_ids)
@@ -1729,6 +1759,7 @@ class WatchConfig:
                 cfg.get("use_stt_fallback"), defaults.use_stt_fallback
             ),
             thinking_mode=thinking_mode,  # type: ignore[arg-type]
+            video_wire_format=video_wire_format,  # type: ignore[arg-type]
             max_output_tokens=max(
                 2048,
                 _safe_int(cfg.get("max_output_tokens"), defaults.max_output_tokens),
@@ -2032,9 +2063,11 @@ DouyinMedia = VideoMedia
 def _safe_int(value: Any, default: int = 0) -> int:
     if value is None or isinstance(value, bool):
         return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -2061,9 +2094,12 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
     if value is None or isinstance(value, bool):
         return default
     try:
-        return float(value)
+        num = float(value)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(num):
+        return default
+    return num
 
 
 def _safe_bool(value: Any, default: bool = False) -> bool:
@@ -2072,6 +2108,8 @@ def _safe_bool(value: Any, default: bool = False) -> bool:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            return default
         return bool(value)
     text = str(value).strip().lower()
     if text in ("1", "true", "yes", "on"):
@@ -2087,6 +2125,8 @@ def _safe_optional_bool(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            return None
         return bool(value)
     text = str(value).strip().lower()
     if text in ("1", "true", "yes", "on"):
@@ -2178,13 +2218,8 @@ def _safe_stt_status(value: Any) -> str:
 
 
 def _safe_optional_score(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return None
-    if num != num:  # NaN guard
+    num = _safe_optional_float(value)
+    if num is None:
         return None
     return round(max(1.0, min(10.0, num)), 2)
 
@@ -2196,9 +2231,29 @@ def _safe_optional_float(value: Any) -> float | None:
         num = float(value)
     except (TypeError, ValueError):
         return None
-    if num != num or num in (float("inf"), float("-inf")):
+    if not math.isfinite(num):
         return None
     return num
+
+
+def _safe_optional_ratio(value: Any) -> float | None:
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.endswith("%"):
+            value = raw[:-1].strip()
+            num = _safe_optional_float(value)
+            if num is None:
+                return None
+            num = num / 100.0
+            return round(max(0.0, min(1.0, num)), 4)
+    num = _safe_optional_float(value)
+    if num is None:
+        return None
+    if num > 1.0 and num <= 100.0:
+        num = num / 100.0
+    return round(max(0.0, min(1.0, num)), 4)
 
 
 def _safe_taste_reason(value: Any) -> str:
@@ -2208,20 +2263,33 @@ def _safe_taste_reason(value: Any) -> str:
     return cleaned[:120]
 
 
+_AFFINITY_ENUM_ALIASES: dict[str, PersonaAffinity] = {
+    "love": "love",
+    "strongly_like": "love",
+    "like": "like",
+    "neutral": "neutral",
+    "dislike": "dislike",
+    "not_interested": "dislike",
+}
+
+
 def normalize_persona_affinity(value: Any) -> PersonaAffinity:
-    """Normalize English or common Chinese persona affinity labels into `love|like|neutral|dislike|''`."""
-    if value is None or isinstance(value, bool):
+    """Normalize strict enum (`love|like|neutral|dislike`) with compact legacy fallback."""
+    if value is None or isinstance(value, (bool, int, float, Mapping, list, tuple, set)):
         return ""
     raw = " ".join(str(value).split()).strip()
+    raw = raw.strip("\"'“”‘’[]【】()（）.。!！?？")
     if not raw:
         return ""
-    low = raw.lower()
-    if low in ("love", "like", "neutral", "dislike"):
-        return low  # type: ignore[return-value]
-    if any(tok in raw for tok in ("超爱", "非常喜欢", "很喜欢", "特别喜欢", "最爱", "强推")):
-        return "love"
-    if any(tok in raw for tok in ("不喜欢", "不感冒", "无感", "劝退", "讨厌", "反感", "没兴趣")):
+    low = raw.lower().replace("-", "_").replace(" ", "_")
+    exact = _AFFINITY_ENUM_ALIASES.get(low)
+    if exact is not None:
+        return exact
+    # Compact legacy Chinese fallback (check negatives before positive stems)
+    if any(tok in raw for tok in ("不喜欢", "不感冒", "无感", "劝退", "不合胃口", "没兴趣", "不感兴趣", "讨厌", "反感")):
         return "dislike"
+    if any(tok in raw for tok in ("超爱", "超喜欢", "非常喜欢", "很喜欢", "特别喜欢", "最爱", "强推")):
+        return "love"
     if any(tok in raw for tok in ("喜欢", "合胃口", "感兴趣", "不错", "挺好")):
         return "like"
     if any(tok in raw for tok in ("一般", "中立", "还行", "普通", "凑合", "中庸")):
